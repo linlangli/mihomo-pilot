@@ -58,3 +58,9 @@ mihomo-pilot sync
 ## 打包
 
 `npm pack --dry-run` 查看清单，`npm pack` 生成可安装的 tarball。发布清单仅包含 CLI、公开基础模板、README 和包元数据。首版支持 macOS ClashX Meta；其他客户端可以自行验证导入 build 导出的 YAML。
+
+## 用 Git 标签发布到 npm
+
+将版本变更合入 main 后，推送与 package.json 版本完全对应的标签，例如 v0.1.0。GitHub Actions 验证提交属于默认分支，检查 CLI 和打包清单，再通过 OIDC 发布。稳定版本使用 latest，预发布版本使用 next。
+
+npm 的 Trusted Publisher 配置为 GitHub 用户 linlangli、仓库 mihomo-pilot、工作流 publish.yml、环境 npm-production。
