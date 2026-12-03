@@ -1,0 +1,9 @@
+{
+  "name": "mihomo-pilot",
+  "version": "0.1.0-beta.1",
+  "description": "Build tested Mihomo profiles and sync them to ClashX Meta on macOS",
+  "bin": { "mihomo-pilot": "bin/mihomo-pilot" },
+  "files": ["bin/mihomo-pilot", "templates/base.yaml", "README.md"],
+  "os": ["darwin"],
+  "keywords": ["mihomo", "clash", "clashx-meta", "cli"]
+}
