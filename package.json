@@ -1,12 +1,17 @@
 {
   "name": "mihomo-pilot",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "Build tested Mihomo profiles and sync them to ClashX Meta on macOS",
   "bin": {
     "mihomo-pilot": "bin/mihomo-pilot"
   },
   "files": [
     "bin/mihomo-pilot",
+    "lib/menu.rb",
+    "lib/navigation.rb",
+    "lib/terminal_table.rb",
+    "lib/profile.rb",
+    "lib/workspace_menu.rb",
     "templates/base.yaml",
     "README.md"
   ],

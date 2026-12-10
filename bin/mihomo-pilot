@@ -11,8 +11,14 @@ require 'open3'
 require 'time'
 require 'optparse'
 require 'ipaddr'
+require 'io/console'
+require_relative '../lib/profile'
+include PilotProfile
 
 HELP = <<~TEXT
+  mihomo-pilot  打开中文交互菜单
+  mihomo-pilot sub add|edit|remove NAME [--state-dir DIR]
+  mihomo-pilot sub list [--state-dir DIR]
   mihomo-pilot build [-o FILE] [--core FILE] [--state-dir DIR] [--home DIR]
   mihomo-pilot sync [--core FILE] [--state-dir DIR] [--home DIR] [--dry-run]
 
@@ -24,14 +30,15 @@ HELP = <<~TEXT
 TEXT
 
 command = ARGV.shift
-if command.nil? || %w[-h --help help].include?(command)
+interactive = command.nil? && STDIN.tty? && STDOUT.tty?
+if (command.nil? && !interactive) || %w[-h --help help].include?(command)
   puts HELP
   exit
 elsif command == '--version'
   puts JSON.parse(File.read(File.expand_path('../package.json', __dir__))).fetch('version')
   exit
 end
-abort HELP unless %w[build sync].include?(command)
+abort HELP unless interactive || %w[build sync sub].include?(command)
 options = {}
 begin
   OptionParser.new do |parser|
@@ -42,17 +49,22 @@ begin
     parser.on('--home DIR') { |v| options[:home] = v }
     parser.on('-h', '--help') { puts HELP; exit }
   end.parse!
-  abort HELP unless ARGV.empty?
+  abort HELP unless command == 'sub' || ARGV.empty?
 rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{HELP}"
 end
 
+if interactive
+  require_relative '../lib/menu'
+  options.merge!(PilotMenu.settings)
+end
+
 ROOT = File.expand_path(options[:home] || '~/.config/clash.meta')
-legacy = File.join(ROOT, 'scripts', 'clash-cli')
-STATE = File.expand_path(options[:state] || (File.file?(File.join(legacy, 'subscriptions.json')) ? legacy : '~/.config/mihomo-pilot'))
+STATE = File.expand_path(options[:state] || '~/.config/mihomo-pilot')
 REGISTRY = File.join(STATE, 'subscriptions.json')
 PROXY_DOMAINS = File.join(STATE, 'proxy-domains.json')
 TARGET = File.join(ROOT, 'offerpilot.yaml')
+BACKUP = File.join(ROOT, '.offerpilot.previous.yaml')
 BASE = File.file?(File.join(STATE, 'base.yaml')) ? File.join(STATE, 'base.yaml') : File.expand_path('../templates/base.yaml', __dir__)
 CORE = File.expand_path(options[:core] || '~/Library/Application Support/com.metacubex.ClashX.meta/.private_core/com.metacubex.ClashX.ProxyConfigHelper.meta')
 TEST_URL = ENV.fetch('OFFERPILOT_TEST_URL', 'https://www.gstatic.com/generate_204')
@@ -78,6 +90,51 @@ end
 
 def subscriptions
   File.exist?(REGISTRY) ? JSON.parse(File.read(REGISTRY)) : []
+end
+
+def manage_subscriptions(args, supplied_url = nil)
+  action, name = args
+  unless (args == ['list']) || (%w[add edit remove].include?(action) && args.size == 2 && !name.strip.empty?)
+    raise HELP
+  end
+  FileUtils.mkdir_p(STATE, mode: 0700)
+  File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+    raise '订阅目录正被其他任务使用' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    items = subscriptions
+    if action == 'list'
+      puts(items.empty? ? '尚未添加订阅' : items.map { |item| item.fetch('name') })
+      return
+    end
+    item = items.find { |sub| sub.fetch('name') == name }
+    raise '订阅名称已存在' if action == 'add' && item
+    raise '订阅名称不存在' if action != 'add' && !item
+    if action == 'remove'
+      items.delete(item)
+    else
+      if supplied_url
+        url = supplied_url
+      elsif STDIN.tty?
+        warn '请输入新的 HTTP(S) 订阅地址（输入时隐藏）：'
+        url = STDIN.noecho(&:gets).to_s.strip
+        warn ''
+      else
+        url = STDIN.gets.to_s.strip
+      end
+      begin
+        uri = URI.parse(url)
+      rescue URI::InvalidURIError
+        raise '请输入有效的 HTTP(S) 订阅地址'
+      end
+      raise '请输入有效的 HTTP(S) 订阅地址' unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
+      if item
+        item['url'] = url
+      else
+        items << {'name' => name, 'url' => url}
+      end
+    end
+    write_private(REGISTRY, JSON.pretty_generate(items))
+    puts '订阅清单已保存'
+  end
 end
 
 def normalize_proxy_domain(value)
@@ -148,6 +205,7 @@ def subscription_proxies(uri, user_agent)
 end
 
 def synced_nodes(items)
+  rows = []
   candidates = []
   items.each do |sub|
     cache = File.join(STATE, 'cache', Digest::SHA256.hexdigest(sub.fetch('url')) + '.json')
@@ -165,20 +223,30 @@ def synced_nodes(items)
         cached = JSON.parse(File.read(cache))
         raise '缓存已过期' if Time.now.to_i - cached.fetch('time') > CACHE_AGE
         nodes = cached.fetch('nodes')
-        source = '缓存'
+        source = "缓存（#{Time.at(cached.fetch('time')).strftime('%m-%d %H:%M')}）"
       rescue
         detail = e.instance_of?(RuntimeError) && e.message.start_with?('订阅') ? e.message : e.class
-        warn "#{sub['name']} 拉取失败，且无可用缓存（#{detail}）"
+        if @menu_run
+          (@menu_run['missing'] ||= []) << sub['name']
+          rows << [sub['name'], "无可用缓存（#{detail}）", '—']
+        else
+          warn "#{sub['name']} 拉取失败，且无可用缓存（#{detail}）"
+        end
         next
       end
     end
-    puts "#{sub['name']}：#{source}，#{nodes.length} 个候选节点"
+    if @menu_run
+      rows << [sub['name'], source, nodes.length]
+    else
+      puts "#{sub['name']}：#{source}，#{nodes.length} 个候选节点"
+    end
     nodes.each do |node|
       identity = node.reject { |k, _| k == 'name' }.sort.to_h
       hash = Digest::SHA256.hexdigest(JSON.generate(identity))
       candidates << [hash, sub['name'], node]
     end
   end
+  TerminalTable.print_rows('订阅读取结果', %w[订阅 状态 候选节点], rows) if @menu_run
   unique = candidates.uniq { |x| x[0] }
   used_names = {}
   unique.map do |hash, source, node|
@@ -309,10 +377,13 @@ def report_exit_ips(listeners)
   results = cached_proxycheck_lookup(addresses)
 
   puts "节点出口检测：#{exits.size} 个节点，#{addresses.size} 个不同出口 IP"
-  exits.each_with_object({}) do |(name, ip), reputation|
+  rows = []
+  reputation = {}
+  exits.each do |name, ip|
     reputation[name] = {}
     unless ip
-      puts "出口 #{name}：未能获取 IP"
+      rows << [name, '未获取', '—', *Array.new(4, '—')] if @menu_run
+      puts "出口 #{name}：未能获取 IP" unless @menu_run
       next
     end
 
@@ -321,7 +392,8 @@ def report_exit_ips(listeners)
     reputation[name][:country] = location['country_code'] if location.is_a?(Hash)
     detection = result.is_a?(Hash) ? result['detections'] : nil
     unless detection.is_a?(Hash)
-      puts "出口 #{name}：#{ip}，信誉查询无结果"
+      rows << [name, ip, '无结果', *Array.new(4, '—')] if @menu_run
+      puts "出口 #{name}：#{ip}，信誉查询无结果" unless @menu_run
       next
     end
 
@@ -329,12 +401,18 @@ def report_exit_ips(listeners)
     if risk.is_a?(Numeric) && risk.between?(0, 100)
       reputation[name][:purity] = 100 - risk
     end
-    flags = %w[proxy vpn tor anonymous].map do |field|
-      value = {true => '是', false => '否'}.fetch(detection[field], '未知')
-      "#{field}=#{value}"
+    fields = %w[proxy vpn tor anonymous]
+    flags = fields.map { |field| {true => '是', false => '否'}.fetch(detection[field], '未知') }
+    risk_label = risk.is_a?(Numeric) ? "#{risk}/100" : '未知'
+    if @menu_run
+      rows << [name, ip, risk_label, *flags]
+    else
+      details = fields.zip(flags).map { |field, value| "#{field}=#{value}" }
+      puts "出口 #{name}：#{ip}，风险 #{risk_label}，#{details.join('，')}"
     end
-    puts "出口 #{name}：#{ip}，风险 #{risk.is_a?(Numeric) ? "#{risk}/100" : '未知'}，#{flags.join('，')}"
   end
+  TerminalTable.print_rows('出口信誉', %w[节点 出口IP 风险 代理 VPN Tor 匿名], rows) if @menu_run
+  reputation
 end
 
 def rank_ai_nodes(results, reputation)
@@ -358,8 +436,13 @@ def rank_ai_nodes(results, reputation)
     [name, attempts, median, purity, score]
   end.sort_by { |name, attempts, median, _, score| [-score, -attempts, median, name] }
 
-  ranked.each do |name, _, _, purity, score|
-    puts format('Ai 排名 %.2f/100  %s  纯净度 %s', score, name, purity || '未知')
+  if @menu_run
+    rows = ranked.map { |name, _, _, purity, score| [name, format('%.2f', score), purity || '未知'] }
+    TerminalTable.print_rows('Ai 排名', %w[节点 综合分 纯净度], rows)
+  else
+    ranked.each do |name, _, _, purity, score|
+      puts format('Ai 排名 %.2f/100  %s  纯净度 %s', score, name, purity || '未知')
+    end
   end
   ranked.map(&:first)
 end
@@ -399,6 +482,8 @@ def healthy_nodes(nodes)
       nodes.each { |node| queue << node }
       passed = Queue.new
       ai_results = Queue.new
+      completed = 0
+      progress = Mutex.new
       threads = Array.new([nodes.length, 12].min) do
         Thread.new do
           loop do
@@ -411,6 +496,12 @@ def healthy_nodes(nodes)
             if 2.times.any? { node_delay(port, name, TEST_URL, '204') }
               passed << name
             end
+            if @menu_run
+              progress.synchronize do
+                completed += 1
+                print "\r普通检测 #{completed} / #{nodes.size}"; STDOUT.flush
+              end
+            end
             next unless japanese_node?(node)
 
             delays = AI_TEST_ATTEMPTS.times.map { node_delay(port, name, AI_TEST_URL, '200') }.compact.sort
@@ -420,19 +511,38 @@ def healthy_nodes(nodes)
         end
       end
       threads.each(&:value)
+      puts if @menu_run
       names = []
       names << passed.pop until passed.empty?
       results = []
       results << ai_results.pop until ai_results.empty?
       results.sort_by! { |name, successes, median| [-successes, median || Float::INFINITY, name] }
-      results.each do |name, successes, median|
-        timing = median ? "，延迟中位数 #{median} ms" : ''
-        puts "Ai 检测 #{name}：#{successes}/#{AI_TEST_ATTEMPTS} 成功#{timing}"
+      if @menu_run
+        rows = results.map { |name, successes, median| [name, "#{successes}/#{AI_TEST_ATTEMPTS}", median || '—'] }
+        TerminalTable.print_rows('Ai 检测', %w[节点 成功次数 延迟中位数(ms)], rows)
+      else
+        results.each do |name, successes, median|
+          timing = median ? "，延迟中位数 #{median} ms" : ''
+          puts "Ai 检测 #{name}：#{successes}/#{AI_TEST_ATTEMPTS} 成功#{timing}"
+        end
       end
       ai_names = results.select { |_, successes, _| successes.positive? }.map(&:first)
       retained_names = names | ai_names
       reputation = report_exit_ips(listeners.select { |listener| retained_names.include?(listener['proxy']) })
+      if @menu_run
+        puts "日本名称候选 #{results.size} · ChatGPT 探测成功 #{ai_names.size} · 成功且确认为 JP #{ai_names.count { |n| reputation.fetch(n, {})[:country] == 'JP' }}"
+      end
       ai_names = rank_ai_nodes(results, reputation)
+      if @menu_run
+        probes = results.map { |name, successes, median| [name, [successes, median]] }.to_h
+        @menu_run['details'] = nodes.map do |node|
+          name = node.fetch('name')
+          hits, delay = probes[name]
+          info = reputation.fetch(name, {})
+          {'name' => name, 'passed' => names.include?(name), 'ai' => ai_names.include?(name),
+           'hits' => hits, 'delay' => delay, 'country' => info[:country], 'purity' => info[:purity]}
+        end
+      end
       [nodes.select { |node| names.include?(node['name']) }, ai_names, reputation]
     ensure
       Process.kill('TERM', pid) rescue nil
@@ -448,10 +558,22 @@ def build_config(nodes, ai_names, candidates)
     {'name' => 'Proxies', 'type' => 'select', 'proxies' => ['自动切换'] + nodes.map { |node| node['name'] }},
     {'name' => '自动切换', 'type' => 'fallback', 'proxies' => nodes.map { |node| node['name'] }, 'url' => TEST_URL, 'interval' => 300, 'timeout' => TIMEOUT, 'lazy' => false, 'expected-status' => 204},
     {'name' => 'Ai', 'type' => 'fallback', 'proxies' => ai_names, 'url' => AI_TEST_URL, 'interval' => 300, 'timeout' => TIMEOUT, 'lazy' => false, 'expected-status' => 200},
-    {'name' => '51talk', 'type' => 'select', 'proxies' => ['DIRECT']},
     {'name' => 'Final', 'type' => 'select', 'proxies' => ['DIRECT', 'Proxies']}
   ]
-  company_rules = ['DOMAIN-SUFFIX,51talk.com,51talk', 'DOMAIN-SUFFIX,51talk.biz,51talk', 'DOMAIN-KEYWORD,51talk,51talk']
+  specs = custom_groups
+  groups.concat(compile_groups(specs, nodes.map { |n| n.fetch('name') }, ai_names))
+  config['rules'] = configured_rules(specs)
+  dns = config.fetch('dns', {})
+  if dns['enhanced-mode'] == 'fake-ip'
+    dns['fake-ip-filter'] = Array(dns['fake-ip-filter']) | ['+.51talk.com', '+.51talk.biz']
+  end
+  config['proxies'] = nodes | candidates.select { |node| ai_names.include?(node['name']) }
+  config['proxy-groups'] = groups
+  config
+end
+
+def configured_rules(specs = custom_groups)
+  company_rules = ['DOMAIN-SUFFIX,51talk.com,DIRECT', 'DOMAIN-SUFFIX,51talk.biz,DIRECT', 'DOMAIN-KEYWORD,51talk,DIRECT']
   domain_rules = proxy_domains.map { |domain| "DOMAIN-SUFFIX,#{domain},Proxies" }
   direct_rules = %w[private_ip private_domain google-cn_domain microsoft-update_domain bilibili_domain game_cn cn_domain cn_ip].map do |provider|
     suffix = provider == 'private_ip' ? ',no-resolve' : ''
@@ -460,14 +582,10 @@ def build_config(nodes, ai_names, candidates)
   overseas = %w[github_domain youtube_domain google_domain microsoft_domain apple_domain tiktok_domain telegram_domain netflix_domain bahamut_domain disney_domain hbomax_domain spotify_domain steam_domain paypal_domain google_ip telegram_ip netflix_ip apple_ip gfw].map do |provider|
     "RULE-SET,#{provider},Proxies"
   end
-  config['rules'] = company_rules + direct_rules.first(2) + ['RULE-SET,ai,Ai'] + domain_rules + direct_rules.drop(2) + overseas + ['MATCH,Final']
-  dns = config.fetch('dns', {})
-  if dns['enhanced-mode'] == 'fake-ip'
-    dns['fake-ip-filter'] = Array(dns['fake-ip-filter']) | ['+.51talk.com', '+.51talk.biz']
-  end
-  config['proxies'] = nodes | candidates.select { |node| ai_names.include?(node['name']) }
-  config['proxy-groups'] = groups
-  config
+  custom = specs.flat_map { |g| g.fetch('domains').map { |d| [d, g.fetch('name')] } }
+  custom.sort_by! { |domain, _| -domain.length }
+  custom_rules = custom.map { |domain, group| "DOMAIN-SUFFIX,#{domain},#{group}" }
+  company_rules + direct_rules.first(2) + custom_rules + ['RULE-SET,ai,Ai'] + domain_rules + direct_rules.drop(2) + overseas + ['MATCH,Final']
 end
 
 def active_port
@@ -478,12 +596,21 @@ def reload_config(path)
   api(active_port, :put, '/configs?force=true', {'path' => path}, ENV['OFFERPILOT_API_SECRET'])
 end
 
-def run_pipeline(command, output, dry)
+def run_pipeline(command, output, dry, backup_digest = nil)
+  if command == 'restore'
+    raise '尚无可回退配置' unless File.file?(BACKUP)
+    data = File.binread(BACKUP)
+    raise '备份已变化，请重新确认回退。' unless Digest::SHA256.hexdigest(data) == backup_digest
+    validate(BACKUP)
+    return apply_profile(data, profile_yaml(data))
+  end
   raise '尚未添加订阅' if subscriptions.empty?
+  puts "正在读取订阅…" if @menu_run
   candidates = synced_nodes(subscriptions)
   puts "去重后 #{candidates.length} 个候选节点，开始检测"
   nodes, ai_names, reputation = healthy_nodes(candidates)
   puts "通过检测 #{nodes.length} 个节点"
+  @menu_run.merge!('candidates' => candidates.size, 'passed' => nodes.size, 'ai' => ai_names.size) if @menu_run
   raise '没有节点通过检测，保留原配置' if nodes.empty?
   raise '没有通过 ChatGPT 检测且出口确认为 JP 的日本候选节点，保留当前配置' if ai_names.empty?
   display_names = reputation.each_with_object({}) do |(name, info), names|
@@ -503,11 +630,32 @@ def run_pipeline(command, output, dry)
   candidates = renamed_nodes.values
   ai_names = ai_names.map { |name| display_names.fetch(name, name) }
   puts "Ai 首选 #{ai_names.first}，备用 #{ai_names.size - 1} 个节点"
-  data = YAML.dump(build_config(nodes, ai_names, candidates))
+  config = build_config(nodes, ai_names, candidates)
+  data = YAML.dump(config)
   candidate = File.join(ROOT, ".mihomo-pilot-#{Process.pid}.yaml")
   begin
     write_private(candidate, data)
+    puts "正在校验配置…" if @menu_run
     validate(candidate)
+    if @menu_run && command == 'sync'
+      summary = profile_summary(config)
+      baseline = @preview_summary || (File.file?(TARGET) && profile_summary(profile_yaml(File.read(TARGET))))
+      puts @preview_summary ? '与刚才的预演比较' : '与工作目录中的已同步配置比较'
+      print_diff(baseline, summary)
+      Array(@menu_run['missing']).each do |source|
+        puts "订阅「#{source}」不可用，本次不会纳入该来源的节点。"
+      end
+      digest = Digest::SHA256.hexdigest(data)
+      if dry
+        @preview_digest, @preview_summary = digest, summary
+      elsif @preview_digest && @preview_digest != digest
+        unless menu('重新检测的配置与预演不同，是否加载本次结果？', ['取消加载', '确认加载']) == 1
+          @menu_run['cancelled'] = true
+          puts '已取消加载。'
+          return
+        end
+      end
+    end
     if dry
       puts '预览完成，配置已通过内核校验'
       return
@@ -517,18 +665,28 @@ def run_pipeline(command, output, dry)
       puts "配置已生成：#{output}"
       return
     end
-    previous = File.exist?(TARGET) ? File.binread(TARGET) : nil
-    # Verify the running controller is available before replacing anything.
-    api(active_port, :get, '/version', nil, ENV['OFFERPILOT_API_SECRET'])
+    apply_profile(data, config)
+  ensure
+    File.delete(candidate) if File.exist?(candidate)
+  end
+end
+
+def apply_profile(data, config)
+  previous = File.exist?(TARGET) ? File.binread(TARGET) : nil
+  api(active_port, :get, '/version', nil, ENV['OFFERPILOT_API_SECRET'])
+  puts "正在加载并核对策略组…" if @menu_run
+  Thread.handle_interrupt(Interrupt => :never) do
     write_private(TARGET, data)
     begin
       reload_config(TARGET)
-      state = api(active_port, :get, '/proxies/' + URI.encode_www_form_component('自动切换').gsub('+', '%20'), nil, ENV['OFFERPILOT_API_SECRET'])
-      raise '加载后的策略组节点不匹配' unless (state['all'] || []).sort == nodes.map { |n| n['name'] }.sort
-      ai_state = api(active_port, :get, '/proxies/Ai', nil, ENV['OFFERPILOT_API_SECRET'])
-      raise '加载后的 Ai 节点顺序不匹配' unless ai_state['all'] == ai_names
+      config.fetch('proxy-groups').each do |group|
+        path = '/proxies/' + URI.encode_www_form_component(group.fetch('name')).gsub('+', '%20')
+        state = api(active_port, :get, path, nil, ENV['OFFERPILOT_API_SECRET'])
+        raise "加载后的 #{group['name']} 成员不匹配" unless state['all'] == group.fetch('proxies')
+      end
       api(active_port, :put, '/proxies/Final', {'name' => 'DIRECT'}, ENV['OFFERPILOT_API_SECRET'])
       raise 'Final 未切换为直连' unless api(active_port, :get, '/proxies/Final', nil, ENV['OFFERPILOT_API_SECRET'])['now'] == 'DIRECT'
+      write_private(BACKUP, previous) if previous && previous != data.b
     rescue => e
       if previous
         write_private(TARGET, previous)
@@ -545,18 +703,17 @@ def run_pipeline(command, output, dry)
       raise e
     end
     puts "已生成并加载 #{TARGET}"
-  ensure
-    File.delete(candidate) if File.exist?(candidate)
+    @menu_run['loaded'] = true if @menu_run
   end
 end
 
-begin
+def execute_pipeline(command, options)
   raise "找不到可执行的 Mihomo 内核，请用 --core 指定路径" unless File.file?(CORE) && File.executable?(CORE)
-  raise "缺少订阅清单 #{REGISTRY}，请参阅 README" unless File.file?(REGISTRY)
+  raise "缺少订阅清单 #{REGISTRY}，请参阅 README" unless command == 'restore' || File.file?(REGISTRY)
   output = File.expand_path(options.fetch(:output, 'profile.yaml'))
   if command == 'build'
     raise '输出文件须使用 .yaml 或 .yml 扩展名' unless %w[.yaml .yml].include?(File.extname(output).downcase)
-    protected_files = [TARGET, BASE, File.join(ROOT, 'config.yaml'), File.join(ROOT, 'config.yml')]
+    protected_files = [TARGET, BACKUP, BASE, File.join(ROOT, 'config.yaml'), File.join(ROOT, 'config.yml')]
     raise '请选择独立的输出文件，以免覆盖客户端配置或模板' if protected_files.any? do |path|
       path == output || (File.exist?(output) && File.exist?(path) && File.identical?(path, output))
     end
@@ -567,8 +724,27 @@ begin
     # Different subscription directories can still target the same active profile.
     File.open(File.join(ROOT, '.mihomo-pilot.lock'), File::RDWR | File::CREAT, 0600) do |home_lock|
       raise '此工作目录正在同步' unless home_lock.flock(File::LOCK_EX | File::LOCK_NB)
-      run_pipeline(command, output, options[:dry])
+      # Older clash_merge installations write the same target using a different lock.
+      legacy_state = File.join(ROOT, 'scripts', 'clash-cli')
+      if command != 'build' && File.directory?(legacy_state) && !File.identical?(legacy_state, STATE)
+        File.open(File.join(legacy_state, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |legacy_lock|
+          raise 'clash_merge 正在同步' unless legacy_lock.flock(File::LOCK_EX | File::LOCK_NB)
+          run_pipeline(command, output, options[:dry], options[:backup_digest])
+        end
+      else
+        run_pipeline(command, output, options[:dry], options[:backup_digest])
+      end
     end
+  end
+end
+
+begin
+  if interactive
+    PilotMenu.new.run
+  elsif command == 'sub'
+    manage_subscriptions(ARGV)
+  else
+    execute_pipeline(command, options)
   end
 rescue => e
   warn "错误：#{e.message}"

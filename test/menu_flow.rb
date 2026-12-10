@@ -1,0 +1,207 @@
+# Run with MIHOMO_CORE=/path/to/mihomo ruby test/menu_flow.rb
+# Uses a real kernel and controller, local substitutes for internet probes.
+require 'tmpdir'
+require 'pty'
+require 'io/console'
+require 'expect'
+require 'socket'
+require 'webrick'
+require 'yaml'
+require 'json'
+require 'fileutils'
+require 'net/http'
+require 'timeout'
+require 'open3'
+
+project = File.expand_path('..', __dir__)
+core = ENV.fetch('MIHOMO_CORE', File.expand_path('~/Library/Application Support/com.metacubex.ClashX.meta/.private_core/com.metacubex.ClashX.ProxyConfigHelper.meta'))
+abort '请通过 MIHOMO_CORE 指定本地 Mihomo 内核' unless File.executable?(core)
+Dir.mktmpdir('pilot-flow-') do |dir|
+  state = File.join(dir, '.config/mihomo-pilot')
+  home = File.join(dir, '.config/clash.meta')
+  FileUtils.mkdir_p([File.join(state, 'cache'), home])
+  controller_port = TCPServer.open('127.0.0.1', 0) { |s| s.addr[1] }
+  server = WEBrick::HTTPServer.new(BindAddress: '127.0.0.1', Port: 0, AccessLog: [], Logger: WEBrick::Log.new(File::NULL))
+  requests = []
+  server.mount_proc('/') do |req, res|
+    requests << req.path
+    case req.path
+    when '/sub' then res.body = YAML.dump('proxies' => [{'name' => 'JP Tokyo 01', 'type' => 'direct'}])
+    when '/204' then res.status = 204
+    when '/trace' then res.body = "ip=203.0.113.9\n"
+    when '/ai' then res.body = 'ok'
+    else res.status = 404
+    end
+  end
+  worker = Thread.new { server.start }
+  url = "http://127.0.0.1:#{server.config[:Port]}"
+  base = YAML.load_file(File.join(project, 'templates/base.yaml'))
+  base.merge!('mixed-port' => 0, 'external-controller' => "127.0.0.1:#{controller_port}")
+  base['rule-providers'].each_value { |v| v.replace('type' => 'inline', 'behavior' => 'domain', 'payload' => ['example.org']) }
+  File.write(File.join(state, 'base.yaml'), YAML.dump(base))
+  File.write(File.join(state, 'menu-settings.json'), JSON.generate(core: core))
+  reputation = {'203.0.113.9' => {checked_at: Time.now.to_i, result: {location: {country_code: 'JP'}, detections: {risk: 2}}}}
+  File.write(File.join(state, 'cache/proxycheck.json'), JSON.generate(reputation))
+  # Route the two fixed third-party probe URLs to the local HTTP fixture.
+  fixture = File.join(dir, 'fixture.rb')
+  File.write(fixture, <<~CODE)
+    TracePoint.new(:call) do |event|
+      next unless event.method_id == :run_pipeline
+      event.disable
+      [:AI_TEST_URL, :EXIT_IP_URL].each { |key| Object.send(:remove_const, key) }
+      Object.const_set(:AI_TEST_URL, '#{url}/ai')
+      Object.const_set(:EXIT_IP_URL, '#{url}/trace')
+    end.enable
+  CODE
+  initial = File.join(home, 'initial.yaml')
+  File.write(initial, YAML.dump(base.merge('rules' => ['MATCH,DIRECT'])))
+  kernel = spawn(core, '-d', home, '-f', initial, out: File.join(dir, 'kernel.log'), err: [:child, :out])
+  begin
+    Timeout.timeout(5) do
+      loop do
+        begin
+          TCPSocket.open('127.0.0.1', controller_port, &:close)
+          break
+        rescue Errno::ECONNREFUSED
+          sleep 0.05
+        end
+      end
+    end
+    env = {'HOME' => dir, 'TERM' => 'xterm-256color', 'OFFERPILOT_API_PORT' => controller_port.to_s,
+           'OFFERPILOT_API_SECRET' => nil, 'RUBYOPT' => "-r#{fixture}", 'OFFERPILOT_TEST_URL' => "#{url}/204"}
+    PTY.spawn(env, File.join(project, 'bin/mihomo-pilot')) do |r,w,pid|
+      r.winsize = [32, 100]
+      wait = ->(str) { raise "未出现：#{str}" unless r.expect(str, 15) }
+      send_key = ->(s) { w.write(s); w.flush }
+      begin
+        wait.call('q 退出'); send_key.call("\r")
+        wait.call('订阅名称'); send_key.call("测试来源\n")
+        wait.call('输入时隐藏'); send_key.call("#{url}/sub\n")
+        wait.call('按回车继续'); send_key.call("\n")
+        wait.call('❯ 2. 预演并检查配置'); wait.call('q 退出'); send_key.call("\e[B")
+        wait.call('选择导出路径'); wait.call('q 退出'); send_key.call("\e[B")
+        wait.call('＋ 添加订阅'); wait.call('2. 测试来源'); wait.call('q 退出'); send_key.call("\e[C")
+        wait.call('❯ 1. ＋ 添加订阅'); wait.call('Esc 返回'); send_key.call("\e[D")
+        wait.call('❯ 4. 管理订阅'); wait.call('q 退出'); send_key.call('7')
+        [core, home, state].each_with_index do |current, offset|
+          wait.call('Esc 返回'); send_key.call((offset + 2).to_s)
+          source = offset.zero? ? '自定义' : '默认'
+          wait.call("当前路径（#{source}）：#{current}")
+          wait.call('新路径（Esc 或留空返回）：'); send_key.call("\e")
+          wait.call("❯ #{offset + 2}. 更换")
+        end
+        wait.call('Esc 返回'); send_key.call("\e")
+        wait.call('❯ 7. 设置与诊断'); wait.call('q 退出'); send_key.call('2')
+        wait.call('预览完成，配置已通过内核校验')
+        raise '预演写入了目标配置' if File.exist?(File.join(home, 'offerpilot.yaml'))
+        wait.call('按回车继续'); send_key.call("\n")
+        wait.call('Esc 返回'); send_key.call("\e[B")
+        wait.call('Esc 返回'); send_key.call("\r")
+        wait.call('普通可用节点'); wait.call('Esc 返回'); send_key.call('1')
+        wait.call('Esc 返回'); send_key.call('1')
+        wait.call('Ai 结果：已入选'); wait.call('按回车继续'); send_key.call("\n")
+        wait.call('Esc 返回'); send_key.call("\e")
+        wait.call('Esc 返回'); send_key.call("\r")
+        wait.call('已生成并加载'); wait.call('按回车继续'); send_key.call("\n")
+        wait.call('q 退出'); send_key.call('q')
+        Timeout.timeout(8) do
+          begin
+            loop { r.readpartial(1024) }
+          rescue EOFError, Errno::EIO
+            Process.wait(pid)
+          end
+        end
+        raise '菜单退出失败' unless $?.success?
+      ensure
+        Process.kill('TERM', pid) rescue nil
+      end
+    end
+    target = YAML.load_file(File.join(home, 'offerpilot.yaml'))
+    summary = JSON.parse(File.read(File.join(state, 'menu-history.json')))
+    raise '同步摘要错误' unless summary['sync'] && summary['last'].values_at('passed','ai','loaded') == [1,1,true]
+    ai = JSON.parse(Net::HTTP.new('127.0.0.1', controller_port, nil).get('/proxies/Ai').body)
+    raise '控制器未应用生成的节点' unless ai['all'] == target['proxies'].map { |p| p['name'] }
+    raise '未实际运行两次检测' unless %w[/sub /204 /ai /trace].all? { |path| requests.count(path) >= 2 }
+    binary = File.join(project, 'bin/mihomo-pilot')
+    PTY.spawn(env.merge('TERM' => 'dumb'), binary) do |r,w,pid|
+      Timeout.timeout(20) do
+        wait = ->(s) { raise "未出现：#{s}" unless r.expect(s, 10) }
+        wait.call('输入编号'); w.puts '5'
+        wait.call('输入编号'); w.puts '1'
+        wait.call('输入完整域名'); w.puts 'Example.ORG'
+        wait.call('按回车继续'); w.puts
+        wait.call('输入编号'); w.puts '3'
+        wait.call('保存到'); w.puts File.join(dir, 'export.yaml')
+        wait.call('配置已生成'); wait.call('按回车继续'); w.puts
+        wait.call('输入编号'); w.puts '0'
+        r.read rescue nil
+        Process.wait(pid)
+      end
+    end
+    exported = YAML.load_file(File.join(dir, 'export.yaml'))
+    raise '代理域名规则缺失' unless exported.fetch('rules').include?('DOMAIN-SUFFIX,example.org,Proxies')
+    cli = lambda do |args, input = ''|
+      out, status = Open3.capture2e(env, binary, *args, stdin_data: input)
+      raise "命令失败：#{args.first} #{out}" unless status.success?
+      out
+    end
+    cli.call(%w[sub add backup], "#{url}/sub\n")
+    cli.call(%w[sub edit backup], "#{url}/sub\n")
+    raise '订阅列表缺失' unless cli.call(%w[sub list]).include?('backup')
+    cli.call(%w[sub remove backup])
+    cli.call(['build', '--core', core, '-o', File.join(dir, 'cli.yaml')])
+    cli.call(['sync', '--dry-run', '--core', core])
+    cli.call(['sync', '--core', core])
+    target_path = File.join(home, 'offerpilot.yaml')
+    previous = File.binread(target_path)
+    PTY.spawn(env.merge('TERM' => 'dumb'), binary) do |r,w,pid|
+      Timeout.timeout(45) do
+        wait = ->(s) { raise "未出现：#{s}" unless r.expect(s, 8) }
+        choose = ->(n) { wait.call('输入编号'); w.puts n }
+        choose.call(8); choose.call(1)
+        wait.call('给分组起名'); w.puts '我的 AI'
+        choose.call(2); choose.call(2)
+        wait.call('输入要交给这个组的域名'); w.puts 'tools.example.org'
+        choose.call(1); wait.call('按回车继续'); w.puts
+        choose.call(5); choose.call(2)
+        wait.call('要查询的域名'); w.puts 'chat.tools.example.org'
+        wait.call('chat.tools.example.org → 我的 AI'); wait.call('需实际连接确认')
+        wait.call('按回车继续'); w.puts
+        choose.call(2); wait.call('新增 1'); wait.call('预览完成')
+        wait.call('按回车继续'); w.puts
+        # A concurrent settings change between preview and recheck must require consent.
+        registry = File.join(state, 'proxy-domains.json')
+        File.write(registry, JSON.generate(%w[example.org changed.example.net]))
+        choose.call(1); wait.call('重新检测的配置与预演不同'); choose.call(1)
+        wait.call('已取消加载'); wait.call('按回车继续'); w.puts
+        raise '取消时覆盖了目标配置' unless File.binread(target_path) == previous
+        choose.call(1); wait.call('已生成并加载'); wait.call('按回车继续'); w.puts
+        loaded = YAML.load_file(target_path)
+        group = loaded.fetch('proxy-groups').find { |g| g['name'] == '我的 AI' }
+        raise '自定义策略或成员错误' unless group && group['type'] == 'url-test' && group['proxies'] == ai['all']
+        rules = loaded.fetch('rules')
+        raise '自定义域名没有优先于通用 Ai 规则' unless rules.index('DOMAIN-SUFFIX,tools.example.org,我的 AI') < rules.index('RULE-SET,ai,Ai')
+        backup = File.join(home, '.offerpilot.previous.yaml')
+        raise '旧配置备份有误' unless File.binread(backup) == previous && (File.stat(backup).mode & 0777) == 0600
+        choose.call(6); wait.call('按回车继续'); w.puts
+        choose.call(3); choose.call(2)
+        wait.call('已生成并加载'); wait.call('按回车继续'); w.puts
+        raise '回退内容有误' unless File.binread(target_path) == previous
+        running = JSON.parse(Net::HTTP.new('127.0.0.1', controller_port, nil).get('/proxies').body)
+        raise '回退后仍有自定义组' if running.fetch('proxies').key?('我的 AI')
+        choose.call(0)
+        r.read rescue nil
+        Process.wait(pid)
+      end
+    end
+    puts '通过：自定义组向导、子域名查询、预演差异确认、真实控制器加载与回退。'
+    puts '通过：编号菜单、代理域名、导出与 sub / build / sync 原有命令。'
+    puts "本地探测请求：#{requests.group_by(&:itself).transform_values(&:size)}"
+    puts '通过：真实 Mihomo 内核已加载隔离配置，预演和同步均已完成。'
+  ensure
+    Process.kill('TERM', kernel) rescue nil
+    Process.wait(kernel) rescue nil
+    server.shutdown
+    worker.join
+  end
+end
