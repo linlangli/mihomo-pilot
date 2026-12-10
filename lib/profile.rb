@@ -5,38 +5,114 @@ module PilotProfile
                 'url-test' => '自动测速 · 优先低延迟节点',
                 'select' => '手动选择 · 在 ClashX 中切换节点'}.freeze
 
+  def configured_rules(specs = custom_groups)
+    proxy = rule_target(specs, 'proxy')
+    explicit_rules = domain_overrides.sort_by { |r| [r['kind'] == 'DOMAIN-KEYWORD' ? 1 : 0, -r['value'].length] }.map do |r|
+      [r['kind'], r['value'], r['target']].join(',')
+    end
+    domain_rules = proxy_domains.map { |domain| "DOMAIN-SUFFIX,#{domain},#{proxy}" }
+    direct_rules = %w[private_ip private_domain google-cn_domain microsoft-update_domain bilibili_domain game_cn cn_domain cn_ip].map do |provider|
+      suffix = provider == 'private_ip' ? ',no-resolve' : ''
+      "RULE-SET,#{provider},DIRECT#{suffix}"
+    end
+    overseas = %w[github_domain youtube_domain google_domain microsoft_domain apple_domain tiktok_domain telegram_domain netflix_domain bahamut_domain disney_domain hbomax_domain spotify_domain steam_domain paypal_domain google_ip telegram_ip netflix_ip apple_ip gfw].map do |provider|
+      "RULE-SET,#{provider},#{proxy}"
+    end
+    custom = specs.flat_map { |g| g.fetch('domains').map { |d| [d, g.fetch('name')] } }
+    custom.sort_by! { |domain, _| -domain.length }
+    custom_rules = custom.map { |domain, group| "DOMAIN-SUFFIX,#{domain},#{group}" }
+    explicit_rules + direct_rules.first(2) + custom_rules + ["RULE-SET,ai,#{rule_target(specs, 'ai')}"] + domain_rules + direct_rules.drop(2) + overseas + ["MATCH,#{rule_target(specs, 'final')}"]
+  end
+
+  def normalize_proxy_domain(value)
+    domain = value.to_s.strip.downcase.sub(/\.\z/, '')
+    labels = domain.split('.', -1)
+    valid = domain.bytesize <= 253 && labels.length >= 2 &&
+            labels.all? { |label| label.match?(/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/) } &&
+            labels.last.match?(/[a-z]/)
+    raise '请输入完整域名，例如 example.com；不要包含协议、端口、路径或通配符。国际化域名请使用 Punycode。' unless valid
+    domain
+  end
+
   def plain_node(name)
     name.sub(/【纯净度 (?:\d+(?:\.\d+)?\/100|未知)】\z/, '')
   end
 
+  def default_groups
+    [
+      ['Proxies', 'select', 'all', ['自动切换'], 'proxy'],
+      ['自动切换', 'fallback', 'all', [], nil],
+      ['Ai', 'fallback', 'ai', [], 'ai'],
+      ['Final', 'select', 'none', ['DIRECT', 'Proxies'], 'final']
+    ].map do |name, type, source, refs, role|
+      {'name' => name, 'type' => type, 'source' => source, 'include' => refs,
+       'domains' => [], 'roles' => Array(role)}
+    end
+  end
+
+  def group_path
+    File.join(STATE, 'policies.json')
+  end
+
   def custom_groups
-    path = File.join(STATE, 'groups.json')
-    File.exist?(path) ? JSON.parse(File.read(path)) : []
+    return JSON.parse(File.read(group_path)) if File.file?(group_path)
+    legacy = File.join(STATE, 'groups.json')
+    default_groups + (File.file?(legacy) ? JSON.parse(File.read(legacy)) : [])
+  end
+
+  def rule_target(specs, role)
+    group = specs.find { |g| Array(g['roles']).include?(role) }
+    group ? group.fetch('name') : 'REJECT'
   end
 
   def validate_groups(groups)
-    names = %w[DIRECT REJECT REJECT-DROP PASS COMPATIBLE GLOBAL Proxies 自动切换 Ai Final].map(&:downcase)
+    names = %w[DIRECT REJECT REJECT-DROP PASS COMPATIBLE GLOBAL].map(&:downcase)
     domains = []
+    roles = []
     groups.each do |g|
       name = g.fetch('name')
       raise '组名已占用或含有逗号、控制字符，请使用其他名称（例如「我的 AI」）' if name.strip.empty? || name.match?(/[,[:cntrl:]]/) || names.include?(name.downcase)
       names << name.downcase
       raise '不支持的策略' unless STRATEGIES.key?(g['type'])
-      raise '请选择成员来源' unless %w[all ai keyword selected].include?(g['source'])
+      raise '请选择成员来源' unless %w[all ai keyword selected none].include?(g['source'])
       raise '请输入节点关键字' if g['source'] == 'keyword' && g['keyword'].to_s.empty?
       raise '至少选择一个成员' if g['source'] == 'selected' && Array(g['members']).empty?
+      assigned = Array(g['roles'])
+      raise '默认规则归属重复或未知' unless (assigned - %w[proxy ai final]).empty? && (roles & assigned).empty?
+      roles.concat(assigned)
+      if g['check']
+        check = g.fetch('check')
+        uri = URI.parse(check.fetch('url')) rescue nil
+        raise '探测地址需要完整的 HTTP(S) URL' unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
+        raise '探测间隔和超时必须是正整数' unless %w[interval timeout].all? { |k| check[k].is_a?(Integer) && check[k].positive? }
+        raise '期望状态码须在 100 到 599 之间' unless (100..599).cover?(check['expected-status'])
+      end
       g.fetch('domains').each do |domain|
         raise '域名格式有误' unless normalize_proxy_domain(domain) == domain
         raise "域名 #{domain} 已绑定分组" if domains.include?(domain)
         domains << domain
       end
     end
+    edges = groups.to_h { |g| [g.fetch('name'), Array(g['include'])] }
+    done = {}
+    visit = lambda do |name, stack|
+      return if done[name]
+      raise "分组循环引用：#{(stack + [name]).join(' → ')}" if stack.include?(name)
+      edges.fetch(name).each do |ref|
+        next if %w[DIRECT REJECT].include?(ref)
+        raise "策略组 #{name} 引用了不存在的成员 #{ref}" unless edges.key?(ref)
+        visit.call(ref, stack + [name])
+      end
+      done[name] = true
+    end
+    edges.each_key { |name| visit.call(name, []) }
   end
 
   def compile_groups(specs, normal, ai)
     validate_groups(specs)
     specs.map do |g|
       members = case g['source']
+                when 'none' then []
                 when 'all' then normal
                 when 'ai' then ai
                 when 'keyword' then normal.select { |n| plain_node(n).downcase.include?(g.fetch('keyword').downcase) }
@@ -44,11 +120,17 @@ module PilotProfile
                   available = (normal | ai).map { |n| [plain_node(n), n] }.to_h
                   g.fetch('members').map { |n| available[n] }.compact
                 end
-      raise "「#{g['name']}」没有可用成员，请调整成员范围后重新预演" if members.empty?
+      members = (Array(g['include']) + members).uniq
+      if members.empty?
+        puts "「#{g['name']}」没有可用成员，暂时拒绝此组流量"
+        members = ['REJECT']
+      end
       group = {'name' => g['name'], 'type' => g['type'], 'proxies' => members}
       unless g['type'] == 'select'
         url = g['source'] == 'ai' ? AI_TEST_URL : TEST_URL
-        group.merge!('url' => url, 'interval' => 300)
+        group.merge!('url' => url, 'interval' => 300, 'timeout' => TIMEOUT, 'lazy' => false,
+                     'expected-status' => g['source'] == 'ai' ? 200 : 204)
+        group.merge!(g.fetch('check', {}).select { |k, _| %w[url interval timeout expected-status].include?(k) })
       end
       group
     end
@@ -60,20 +142,28 @@ module PilotProfile
 
   def profile_summary(config)
     groups = config.fetch('proxy-groups')
-    ai = groups.find { |g| g['name'] == 'Ai' }
+    ai_rule = config.fetch('rules').find { |rule| rule.start_with?('RULE-SET,ai,') }
+    ai = groups.find { |g| ai_rule && g['name'] == ai_rule.split(',')[2] }
     nodes = config.fetch('proxies').to_h do |n|
       key = plain_node(n.fetch('name'))
       [key, Digest::SHA256.hexdigest(JSON.generate(n.reject { |k, _| k == 'name' }.sort.to_h))]
     end
     policies = groups.to_h do |g|
-      [g.fetch('name'), [g['type'], Array(g['proxies']).map { |member| plain_node(member) }]]
+      [g.fetch('name'), [g['type'], Array(g['proxies']).map { |member| plain_node(member) },
+                         Digest::SHA256.hexdigest(JSON.generate(g.reject { |k, _| %w[name type proxies].include?(k) }))]]
     end
     {nodes: nodes.keys, node_settings: nodes, groups: policies.keys, policies: policies,
+     settings: config.reject { |k, _| %w[proxies proxy-groups rules].include?(k) }.transform_values { |v| Digest::SHA256.hexdigest(JSON.generate(v)) },
      ai: ai && plain_node(ai.fetch('proxies').first.to_s), rules: config.fetch('rules')}
   end
 
   def print_diff(old, current)
     puts '首次生成，本工作目录尚无已同步的配置。' unless old
+    if old
+      before, after = old.fetch(:settings, {}), current.fetch(:settings, {})
+      changed_keys = (before.keys | after.keys).select { |key| before[key] != after[key] }
+      puts "基础配置变化：#{changed_keys.join('、')}" unless changed_keys.empty?
+    end
     old ||= {nodes: [], rules: [], groups: [], ai: nil}
     {nodes: '节点', groups: '策略组', rules: '规则'}.each do |key, label|
       added = current[key] - old[key]
@@ -86,7 +176,8 @@ module PilotProfile
       previous = old[:policies][name]
       policy = current[:policies][name]
       next if previous == policy
-      puts "策略组「#{name}」：#{previous.first} → #{policy.first}，成员或顺序#{previous.last == policy.last ? '保持一致' : '已更新'}"
+      puts "策略组「#{name}」：#{previous.first} → #{policy.first}，成员或顺序#{previous[1] == policy[1] ? '保持一致' : '已更新'}"
+      puts "  探测参数已变化" if previous[2] != policy[2]
     end
     changed = (old[:nodes] & current[:nodes]).select { |n| old[:node_settings][n] != current[:node_settings][n] }
     puts "节点连接参数更新：#{changed.join('、')}" unless changed.empty?

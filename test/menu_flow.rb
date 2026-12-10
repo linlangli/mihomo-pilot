@@ -26,7 +26,12 @@ Dir.mktmpdir('pilot-flow-') do |dir|
   server.mount_proc('/') do |req, res|
     requests << req.path
     case req.path
-    when '/sub' then res.body = YAML.dump('proxies' => [{'name' => 'JP Tokyo 01', 'type' => 'direct'}])
+    when '/sub'
+      if File.exist?(File.join(dir, 'offline'))
+        res.status = 410
+      else
+        res.body = YAML.dump('proxies' => [{'name' => 'JP Tokyo 01', 'type' => 'direct'}])
+      end
     when '/204' then res.status = 204
     when '/trace' then res.body = "ip=203.0.113.9\n"
     when '/ai' then res.body = 'ok'
@@ -121,7 +126,7 @@ Dir.mktmpdir('pilot-flow-') do |dir|
     raise '同步摘要错误' unless summary['sync'] && summary['last'].values_at('passed','ai','loaded') == [1,1,true]
     ai = JSON.parse(Net::HTTP.new('127.0.0.1', controller_port, nil).get('/proxies/Ai').body)
     raise '控制器未应用生成的节点' unless ai['all'] == target['proxies'].map { |p| p['name'] }
-    raise '未实际运行两次检测' unless %w[/sub /204 /ai /trace].all? { |path| requests.count(path) >= 2 }
+    raise '应用预演时重新拉取了订阅' unless requests.count('/sub') == 1
     binary = File.join(project, 'bin/mihomo-pilot')
     PTY.spawn(env.merge('TERM' => 'dumb'), binary) do |r,w,pid|
       Timeout.timeout(20) do
@@ -141,8 +146,8 @@ Dir.mktmpdir('pilot-flow-') do |dir|
     exported = YAML.load_file(File.join(dir, 'export.yaml'))
     raise '代理域名规则缺失' unless exported.fetch('rules').include?('DOMAIN-SUFFIX,example.org,Proxies')
     cli = lambda do |args, input = ''|
-      out, status = Open3.capture2e(env, binary, *args, stdin_data: input)
-      raise "命令失败：#{args.first} #{out}" unless status.success?
+      out, err, status = Open3.capture3(env, binary, *args, stdin_data: input)
+      raise "命令失败：#{args.first} #{out} #{err}" unless status.success?
       out
     end
     cli.call(%w[sub add backup], "#{url}/sub\n")
@@ -172,7 +177,11 @@ Dir.mktmpdir('pilot-flow-') do |dir|
         # A concurrent settings change between preview and recheck must require consent.
         registry = File.join(state, 'proxy-domains.json')
         File.write(registry, JSON.generate(%w[example.org changed.example.net]))
-        choose.call(1); wait.call('重新检测的配置与预演不同'); choose.call(1)
+        choose.call(1); wait.call('预演过期或输入已变化'); wait.call('按回车继续'); w.puts
+        choose.call(1)
+        choose.call(2); wait.call('预览完成'); wait.call('按回车继续'); w.puts
+        File.write(registry, JSON.generate(%w[example.org changed-again.example.net]))
+        choose.call(3); wait.call('重新检测的配置与预演不同'); choose.call(1)
         wait.call('已取消加载'); wait.call('按回车继续'); w.puts
         raise '取消时覆盖了目标配置' unless File.binread(target_path) == previous
         choose.call(1); wait.call('已生成并加载'); wait.call('按回车继续'); w.puts
@@ -194,6 +203,62 @@ Dir.mktmpdir('pilot-flow-') do |dir|
         Process.wait(pid)
       end
     end
+    # Edit the default Ai group, redirect the built-in role, then remove Final.
+    PTY.spawn(env.merge('TERM' => 'dumb'), binary) do |r, w, pid|
+      Timeout.timeout(30) do
+        wait = ->(str) { raise "未出现：#{str}" unless r.expect(str, 8) }
+        choose = ->(n) { wait.call('输入编号'); w.puts n }
+        choose.call(8); choose.call(4); choose.call(3)
+        wait.call('新的组名'); w.puts '应用代理'
+        wait.call('按回车继续'); w.puts
+        choose.call(8); choose.call(4); choose.call(1); choose.call(3); choose.call(1)
+        wait.call('输入要交给这个组的域名'); w.puts
+        choose.call(1); wait.call('按回车继续'); w.puts
+        choose.call(8); choose.call(4); choose.call(5); choose.call(3)
+        wait.call('按回车继续'); w.puts
+        choose.call(8); choose.call(5); choose.call(2); choose.call(2)
+        wait.call('按回车继续'); w.puts
+        choose.call(5); choose.call(3); choose.call(1); choose.call(1)
+        wait.call('输入匹配值'); w.puts 'ads.example.org'
+        choose.call(2); choose.call(1); wait.call('按回车继续'); w.puts
+        wait.call('最近成功同步'); choose.call(0)
+        r.read rescue nil
+        Process.wait(pid)
+      end
+    end
+    # An Ai-sourced custom group still exists; make the exit non-JP to verify
+    # that an empty Ai candidate list cannot block unrelated groups.
+    reputation['203.0.113.9'][:result][:location][:country_code] = 'US'
+    File.write(File.join(state, 'cache/proxycheck.json'), JSON.generate(reputation))
+    cli.call(['sync', '--core', core])
+    loaded = YAML.load_file(target_path)
+    app = loaded['proxy-groups'].find { |g| g['name'] == '应用代理' }
+    raise '默认组未按编辑后的策略加载' unless app['type'] == 'select' && app['proxies'].size == 1 && app['proxies'] != ['REJECT']
+    raise '已删除的默认组仍存在' if loaded['proxy-groups'].any? { |g| %w[Ai Final].include?(g['name']) }
+    raise '默认规则指向错误' unless loaded['rules'].last == 'MATCH,应用代理' && loaded['rules'].include?('RULE-SET,ai,应用代理')
+    raise '拒绝规则未加载' unless loaded['rules'].include?('DOMAIN-SUFFIX,ads.example.org,REJECT')
+    # Offline sources retain the last downloaded bytes; current health is always measured.
+    require 'digest'
+    cache = File.join(state, 'cache', Digest::SHA256.hexdigest("#{url}/sub") + '.json')
+    cached = JSON.parse(File.read(cache))
+    cached['time'] -= 30 * 86400
+    cached['nodes'] << {'name' => 'JP unreachable', 'type' => 'socks5', 'server' => '127.0.0.1', 'port' => 1}
+    File.write(cache, JSON.generate(cached))
+    original_cache = File.binread(cache)
+    File.write(File.join(dir, 'offline'), '')
+    cli.call(['sync', '--core', core])
+    raise '失效订阅被更新' unless original_cache == File.binread(cache)
+    loaded = YAML.load_file(target_path)
+    raise '旧缓存中的失效节点仍在配置里' unless loaded.fetch('proxies').size == 1 && !loaded.to_s.include?('unreachable')
+    stats = JSON.parse(cli.call(%w[status --json])).fetch('last')
+    raise '缓存来源状态错误' unless stats['sources'].first['state'] == 'cache' && stats.values_at('passed','candidates') == [1,2]
+    cached['nodes'].shift
+    File.write(cache, JSON.generate(cached))
+    cli.call(['sync', '--core', core])
+    running = JSON.parse(Net::HTTP.new('127.0.0.1', controller_port, nil).get('/proxies').body).fetch('proxies')
+    raise 'Clash 中保留了失效节点' if running.keys.any? { |name| name.include?('测试来源 |') }
+    raise '空分组应拒绝连接' unless %w[应用代理 自动切换].all? { |name| running.fetch(name)['all'] == ['REJECT'] }
+    puts '通过：旧缓存重新检测、不可用节点从真实控制器移除、全失效时拒绝代理流量、CLI 状态。'
     puts '通过：自定义组向导、子域名查询、预演差异确认、真实控制器加载与回退。'
     puts '通过：编号菜单、代理域名、导出与 sub / build / sync 原有命令。'
     puts "本地探测请求：#{requests.group_by(&:itself).transform_values(&:size)}"

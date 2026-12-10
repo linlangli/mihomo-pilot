@@ -9,8 +9,8 @@ class PilotMenu
   include PilotNavigation
   SETTINGS = File.expand_path('~/.config/mihomo-pilot/menu-settings.json')
   LABELS = {sync: '立即同步到 ClashX', preview: '预演并检查配置', build: '导出配置文件',
-            subs: '管理订阅', domains: '管理代理域名', history: '查看最近结果与缓存',
-            settings: '设置与诊断', groups: '自定义策略组', add: '添加第一个订阅'}.freeze
+            subs: '管理订阅', domains: '管理域名分流', history: '查看最近结果与缓存',
+            settings: '设置与诊断', groups: '管理策略组', add: '添加第一个订阅'}.freeze
 
   def self.settings
     return {} unless File.file?(SETTINGS)
@@ -96,14 +96,14 @@ class PilotMenu
             print "\r\n↑↓ 选择   Enter 确定   ", home ? 'q 退出' : 'Esc 返回'
           end
           STDOUT.flush
-          key = STDIN.getch
+          key = STDIN.getc
           case key
           when "\r", "\n" then return selected
           when "\u0003", "\u0004", 'q' then return nil
           when "\e"
             return nil unless IO.select([STDIN], nil, nil, 0.08)
-            next unless ['[', 'O'].include?(STDIN.getch)
-            case STDIN.getch
+            next unless ['[', 'O'].include?(STDIN.getc)
+            case STDIN.getc
             when 'C'
               if home && split_screen?
                 @expand_direct = true
@@ -200,10 +200,14 @@ class PilotMenu
 
   def domain_menu
     entries = proxy_domains
-    i = menu("代理域名 · 下次同步后生效\n匹配域名及其子域名的连接走 Proxies 策略组。", section_items(:domains, entries)) { |idx| '查看并确认是否移除此域名的代理规则。' if idx >= 2 }
+    i = menu("代理域名 · 下次同步后生效\n额外代理域名及其子域名交给 #{rule_target(custom_groups, 'proxy')}。", section_items(:domains, entries)) { |idx| '查看并确认是否移除此域名的代理规则。' if idx >= 3 }
     return unless i
     return query_domain if i == 1
-    domain = i.zero? ? normalize_proxy_domain(ask('输入完整域名，例如 example.org')) : entries[i - 2]
+    return override_menu if i == 2
+    domain = i.zero? ? normalize_proxy_domain(ask('输入完整域名，例如 example.org')) : entries[i - 3]
+    if i.zero? && show_rule_conflicts(domain, custom_groups)
+      return unless menu('仍要保存代理域名？', ['取消', '确认保存']) == 1
+    end
     return if i.positive? && menu("删除代理域名 #{domain}？", ['保留', '确认删除']) != 1
     FileUtils.mkdir_p(STATE, mode: 0700)
     File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
@@ -216,27 +220,57 @@ class PilotMenu
     pause
   end
 
-  def history
-    path = File.join(STATE, 'menu-history.json')
-    File.file?(path) ? JSON.parse(File.read(path)) : {}
-  rescue JSON::ParserError
-    warn '运行摘要损坏，下次操作后将重新生成。'
-    {}
+  def show_rule_conflicts(domain, specs, overrides = domain_overrides, keyword = false)
+    entries = overrides.map { |r| [r['value'], r['kind'], r['target']] } +
+              specs.flat_map { |g| g.fetch('domains').map { |d| [d, 'DOMAIN-SUFFIX', g['name']] } } +
+              proxy_domains.map { |d| [d, 'DOMAIN-SUFFIX', '代理'] }
+    matches = entries.select do |value, kind, _|
+      next true if keyword && value.include?(domain)
+      kind == 'DOMAIN-KEYWORD' ? domain.include?(value) : domain == value || domain.end_with?(".#{value}") || value.end_with?(".#{domain}")
+    end
+    matches.each { |v, _, target| puts "规则有重叠：#{v} → #{target}。直连/拒绝清单优先，同类后缀取更具体的域名。" }
+    matches.any?
   end
 
-  def record(result)
-    FileUtils.mkdir_p(STATE, mode: 0700)
-    File.open(File.join(STATE, 'history.lock'), File::RDWR | File::CREAT, 0600) do |lock|
-      lock.flock(File::LOCK_EX)
-      data = history
-      details = result.delete('details')
-      data['detection'] = {'time' => result['time'], 'details' => details} if details
-      data['last'] = result
-      data['sync'] = result['time'] if result['loaded']
-      write_private(File.join(STATE, 'menu-history.json'), JSON.generate(data))
+  def override_menu
+    initial = domain_overrides
+    i = menu('直连与拒绝规则 · 优先于分组绑定', ['新增规则'] + initial.map { |r| "#{r['kind']} · #{r['value']} → #{r['target']}" })
+    return unless i
+    current = initial[i - 1] unless i.zero?
+    if current
+      action = menu(current['value'], ['编辑规则', '删除规则'])
+      return unless action
     end
-  rescue IOError, SystemCallError, JSON::ParserError
-    warn '本次运行摘要未能保存。'
+    updated = initial.dup
+    if current && action == 1
+      return unless menu("删除 #{current['value']}？", ['取消', '确认删除']) == 1
+      updated.delete_at(i - 1)
+    else
+      k = menu('匹配方式', ['域名及其子域名', '域名包含关键字'], current && current['kind'] == 'DOMAIN-KEYWORD' ? 1 : 0)
+      return unless k
+      value = ask('输入匹配值').downcase
+      if k.zero?
+        value = normalize_proxy_domain(value)
+      else
+        raise '关键字限字母、数字、点和连字符' unless value.match?(/\A[a-z0-9.-]+\z/)
+      end
+      t = menu('匹配后的动作', ['直连 DIRECT', '拒绝 REJECT'], current && current['target'] == 'REJECT' ? 1 : 0)
+      return unless t
+      rule = {'kind' => %w[DOMAIN-SUFFIX DOMAIN-KEYWORD][k], 'value' => value, 'target' => %w[DIRECT REJECT][t]}
+      others = initial - [current]
+      raise '已有相同匹配条件，请编辑原规则' if others.any? { |r| r.values_at('kind','value') == rule.values_at('kind','value') }
+      show_rule_conflicts(value, custom_groups, others, k == 1)
+      return unless menu("#{value} → #{rule['target']}，保存规则？", ['确认保存', '取消']) == 0
+      current ? updated[i - 1] = rule : updated << rule
+    end
+    FileUtils.mkdir_p(STATE, mode: 0700)
+    File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+      raise '另一个任务正在运行' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+      raise '规则已变化，请重新打开。' unless initial == domain_overrides
+      write_private(File.join(STATE, 'domain-overrides.json'), JSON.pretty_generate(updated))
+    end
+    puts '规则已保存。'
+    pause
   end
 
   def show_history
@@ -251,6 +285,7 @@ class PilotMenu
     end
     puts "最近成功同步：#{data['sync'] || '暂无'}"
     last = data['last']
+    print_source_status(last) if last
     puts(last ? "最近操作：#{last['time']}  #{last['action']} · #{last['status']}" : '暂无运行记录')
     subscriptions.each do |sub|
       path = File.join(STATE, 'cache', Digest::SHA256.hexdigest(sub.fetch('url')) + '.json')
@@ -266,7 +301,7 @@ class PilotMenu
   end
 
   def pipeline_menu(action)
-    @preview_summary = @preview_digest = nil
+    @preview = @preview_summary = @preview_digest = nil
     loop do
       options = {dry: action == :preview}
       if action == :build
@@ -276,15 +311,16 @@ class PilotMenu
         options[:output] = File.expand_path(path.empty? ? 'profile.yaml' : path)
         return if File.exist?(options[:output]) && menu("覆盖 #{options[:output]}？", ['取消', '确认覆盖']) != 1
       end
-      @menu_run = {'action' => LABELS.fetch(action)}
+      @menu_run = {'action' => (action == :apply ? '应用预演' : LABELS.fetch(action))}
       begin
-        execute_pipeline(action == :build ? 'build' : 'sync', options)
+        execute_pipeline({build: 'build', apply: 'apply'}.fetch(action, 'sync'), options)
         @menu_run['status'] = @menu_run['cancelled'] ? '已取消' : '成功'
       rescue Interrupt
         @menu_run['status'] = @menu_run['loaded'] ? '成功' : '已取消'
         puts @menu_run['loaded'] ? '配置已加载。' : '操作已取消。'
       rescue StandardError => e
         @menu_run['status'] = '失败'
+        @menu_run['reason'] = safe_run_error(e)
         puts "操作失败：#{message(e)}"
       ensure
         result = @menu_run
@@ -293,19 +329,21 @@ class PilotMenu
       end
       pause
       if result['status'] == '失败'
-        case menu('下一步', ['返回首页', '重试本次操作', '导出配置', '设置与诊断', '管理订阅'])
-        when 1 then next
+        case menu('下一步', ['返回首页', action == :apply ? '重新预演' : '重试本次操作', '导出配置', '设置与诊断', '管理订阅'])
+        when 1
+          action = :preview if action == :apply
+          next
         when 2 then action = :build; next
         when 3 then settings_menu
         when 4 then subscription_menu
         end
       elsif action == :preview && result['status'] == '成功'
         loop do
-          choice = menu('预演已通过 · 正式同步将重新检测节点', ['继续同步到 ClashX', '查看节点结果', '返回首页'])
+          choice = menu('预演已通过', ['应用这份预演配置', '查看节点结果', '重新检测并同步', '返回首页'])
           if choice == 1
             inspect_nodes(result.fetch('details'))
-          elsif choice == 0
-            action = :sync
+          elsif [0, 2].include?(choice)
+            action = choice.zero? ? :apply : :sync
             break
           else
             return
@@ -327,7 +365,7 @@ class PilotMenu
       @settings_choice = i
       if i.zero?
         puts File.executable?(CORE) ? "内核：#{subscription_user_agent}" : '内核：未找到可执行文件'
-        api(active_port, :get, '/version', nil, ENV['OFFERPILOT_API_SECRET'])
+        api(active_port, :get, '/version', nil, controller_secret)
         puts "控制器：已连接 127.0.0.1:#{active_port}"
         pause
         next
@@ -366,12 +404,12 @@ class PilotMenu
       return value unless value.empty?
       return nil
     end
-    print '新路径（Esc 或留空返回）：'
-    STDOUT.flush
     value = +''
     STDIN.raw do
+      print '新路径（Esc 或留空返回）：'
+      STDOUT.flush
       loop do
-        key = STDIN.getch
+        key = STDIN.getc
         case key
         when "\e", "\u0003", "\u0004" then return nil
         when "\r", "\n" then return value.empty? ? nil : value

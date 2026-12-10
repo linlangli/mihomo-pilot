@@ -17,7 +17,10 @@ env:
   NPM_CONFIG_AUDIT: 'false'
 
 jobs:
+  tests:
+    uses: ./.github/workflows/test.yml
   publish_npm:
+    needs: tests
     runs-on: macos-latest
     timeout-minutes: 30
     environment: npm-production

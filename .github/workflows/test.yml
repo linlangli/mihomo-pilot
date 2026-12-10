@@ -1,0 +1,34 @@
+name: Test
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Test configuration
+        run: ruby test/policies.rb
+      - name: Test with a pinned Mihomo kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) asset=mihomo-darwin-arm64-v1.19.34.gz; digest=1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c ;;
+            x86_64) asset=mihomo-darwin-amd64-v1-v1.19.34.gz; digest=84af3a9ffd4699e02f14b89859c58b4fc380f6a2135037c6e88e6822347ae657 ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --output "$asset" "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/$asset"
+          printf '%s  %s\n' "$digest" "$asset" | shasum -a 256 --check
+          gzip -dc "$asset" > mihomo
+          chmod 700 mihomo
+          cd "$GITHUB_WORKSPACE"
+          MIHOMO_CORE="$RUNNER_TEMP/mihomo" ruby test/menu_flow.rb

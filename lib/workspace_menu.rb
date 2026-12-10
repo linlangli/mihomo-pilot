@@ -25,7 +25,7 @@ module WorkspaceMenu
       next unless i
       d = rows[i]
       reason = if d['ai'] then '已入选'
-               elsif d['hits'].nil? then '名称未匹配日本线路，未进行 ChatGPT 探测'
+               elsif d['hits'].nil? then '未进行 ChatGPT 探测（普通检测未通过、未启用 Ai 候选或名称不匹配）'
                elsif d['hits'].zero? then 'ChatGPT 探测均失败'
                else '出口未确认为 JP'
                end
@@ -65,29 +65,79 @@ module WorkspaceMenu
 
   def group_menu
     initial = custom_groups
-    i = menu("自定义策略组\n分组决定用哪条线路；绑定域名决定哪些网站使用它。\n例如「我的 AI」可用日本 Ai 候选，专门处理你指定的网站。", section_items(:groups, initial)) { |idx| '打开此组，可修改策略、成员和域名或删除分组。' if idx.positive? }
+    i = menu("管理全部策略组\n分组决定用哪条线路；绑定域名决定哪些网站使用它。\n例如「我的 AI」可用日本 Ai 候选，专门处理你指定的网站。", section_items(:groups, initial)) { |idx| '打开此组，可修改策略、成员和域名或删除分组。' if idx.positive? }
     return unless i
     old = initial[i - 1] if i.positive?
     if old
-      action = menu("#{old['name']} · #{old['domains'].join('、')}", ['重新配置策略、成员和域名', '删除分组与绑定规则'])
+      action = menu("#{old['name']} · #{old['domains'].join('、')}", ['编辑策略、节点来源和域名', '删除分组', '重命名', '编辑引用成员及顺序', '接管默认规则', '编辑组内健康检查'])
       return unless action
-      if action == 1
-        return unless menu("删除「#{old['name']}」及其域名规则？", ['保留', '确认删除']) == 1
-        return save_group_change(initial, initial - [old])
+      case action
+      when 1
+        return unless menu("删除「#{old['name']}」及绑定域名？其他组对它的引用会移除，尚未转交的默认规则将拒绝连接。", ['保留', '确认删除']) == 1
+        updated = (initial - [old]).map { |g| g.merge('include' => Array(g['include']) - [old['name']]) }
+        return save_group_change(initial, updated)
+      when 2
+        name = ask('新的组名')
+        updated = initial.map do |g|
+          g.merge('name' => g == old ? name : g['name'], 'include' => Array(g['include']).map { |ref| ref == old['name'] ? name : ref })
+        end
+        return save_group_change(initial, updated)
+      when 3
+        refs = []
+        loop do
+          available = (%w[DIRECT REJECT] + (initial - [old]).map { |g| g['name'] }) - refs
+          idx = menu("按顺序选择引用成员，排在动态节点之前。原成员：#{Array(old['include']).join('、')}；本次：#{refs.join('、')}", ['完成选择'] + available)
+          return unless idx
+          break if idx.zero?
+          refs << available[idx - 1]
+        end
+        return save_group_change(initial, initial.map { |g| g == old ? g.merge('include' => refs) : g })
+      when 5
+        if old['type'] == 'select'
+          puts '手动选择组不执行组内健康检查。'
+          return pause
+        end
+        choice = menu('组内健康检查（不改变订阅节点的入选检测）', ['自定义', '恢复默认'])
+        return unless choice
+        spec = old.dup
+        if choice.zero?
+          fallback = old['source'] == 'ai'
+          current = {'url' => fallback ? AI_TEST_URL : TEST_URL, 'interval' => 300,
+                     'timeout' => TIMEOUT, 'expected-status' => fallback ? 200 : 204}.merge(old.fetch('check', {}))
+          labels = {'url' => '探测 URL', 'interval' => '间隔（秒）', 'timeout' => '超时（毫秒）', 'expected-status' => '期望 HTTP 状态码'}
+          spec['check'] = labels.to_h do |k, label|
+            print "#{label}（回车保留 #{current[k]}）："
+            value = read_line
+            [k, value.empty? ? current[k] : (k == 'url' ? value : Integer(value, 10))]
+          end
+        else
+          spec.delete('check')
+        end
+        return save_group_change(initial, initial.map { |g| g == old ? spec : g })
+      when 4
+        role_idx = menu('选择交给此组的默认规则', ['海外及额外代理域名', '通用 Ai 规则集', '最终匹配 MATCH'])
+        return unless role_idx
+        role = %w[proxy ai final].fetch(role_idx)
+        updated = initial.map do |g|
+          roles = Array(g['roles']) - [role]
+          roles << role if g == old
+          g.merge('roles' => roles)
+        end
+        return save_group_change(initial, updated)
       end
     end
-    name = old ? old['name'] : ask('第 1 步 · 给分组起名，例如「我的 AI」（Ai 已由系统使用）')
+    name = old ? old['name'] : ask('第 1 步 · 给分组起名，例如「我的 AI」')
     strategies = PilotProfile::STRATEGIES
     type = menu("第 2 步 · 为「#{name}」选择策略", strategies.values, old ? strategies.keys.index(old['type']) : 0)
     return unless type
-    sources = %w[all ai keyword selected]
-    choice = menu('第 3 步 · 哪些节点可以加入？', ['所有普通可用节点', '已通过 ChatGPT 检测的日本 Ai 节点', '名称包含指定关键字的可用节点', '从最近一次检测中指定成员和顺序'], old ? sources.index(old['source']) : 1)
+    sources = %w[all ai keyword selected none]
+    choice = menu('第 3 步 · 哪些节点可以加入？', ['所有普通可用节点', '已通过 ChatGPT 检测的日本 Ai 节点', '名称包含指定关键字的可用节点', '从最近一次检测中指定成员和顺序', '仅使用引用成员'], old ? sources.index(old['source']) : 0)
     return unless choice
-    spec = {'name' => name, 'type' => strategies.keys[type], 'source' => sources[choice]}
+    spec = (old || {}).merge('name' => name, 'type' => strategies.keys[type], 'source' => sources[choice])
     if choice == 2
       spec['keyword'] = ask('输入关键字，例如 东京')
     elsif choice == 3
-      candidates = Array(history.dig('detection', 'details')).select { |d| d['passed'] || d['ai'] }.map { |d| d['name'] }
+      candidates = Array(history.dig('detection', 'details')).select { |d| d['passed'] }.map { |d| d['name'] }
       raise '请先完成一次预演，再回来挑选成员。' if candidates.empty?
       members = []
       loop do
@@ -100,23 +150,27 @@ module WorkspaceMenu
       spec['members'] = members
     end
     puts "原域名：#{old['domains'].join('、')}" if old
-    input = ask('第 4 步 · 输入要交给这个组的域名，多个用空格或逗号分隔，例如 chat.example.org')
-    spec['domains'] = input.split(/[\s,，]+/).reject(&:empty?).map { |v| normalize_proxy_domain(v) }.uniq
-    raise '请至少输入一个域名' if spec['domains'].empty?
+    print '第 4 步 · 输入要交给这个组的域名（多个用空格或逗号分隔，回车保留，输入 - 清空）：'
+    input = read_line
+    spec['domains'] = (input == '-' ? '' : input).split(/[\s,，]+/).reject(&:empty?).map { |v| normalize_proxy_domain(v) }.uniq
+    spec['domains'] = Array(old && old['domains']) if input.empty?
+    spec['domains'] = [] if input == '-'
     updated = initial.dup
     old ? updated[i - 1] = spec : updated << spec
     validate_groups(updated)
-    puts "策略：#{strategies[spec['type']]}\n成员范围：#{['普通可用节点','日本 Ai 候选',spec['keyword'],Array(spec['members']).join('、')][choice]}"
+    spec['domains'].each { |d| show_rule_conflicts(d, initial - [old]) }
+    puts "策略：#{strategies[spec['type']]}\n成员范围：#{['普通可用节点','日本 Ai 候选',spec['keyword'],Array(spec['members']).join('、'),'仅引用成员'][choice]}"
     return unless menu("#{spec['domains'].join('、')}（含子域名） → #{name}\n保存后可先预演，正式同步后生效。", ['保存分组', '取消']) == 0
     save_group_change(initial, updated)
   end
 
   def save_group_change(initial, updated)
+    validate_groups(updated)
     FileUtils.mkdir_p(STATE, mode: 0700)
     File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
       raise '另一个任务正在运行' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
       raise '分组已在其他窗口修改，请重新打开。' unless custom_groups == initial
-      write_private(File.join(STATE, 'groups.json'), JSON.pretty_generate(updated))
+      write_private(group_path, JSON.pretty_generate(updated))
     end
     puts '分组设置已保存。下一步：返回首页，选择「预演并检查配置」。'
     pause

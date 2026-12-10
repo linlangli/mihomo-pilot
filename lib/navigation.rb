@@ -22,7 +22,7 @@ module PilotNavigation
     '＋ 添加订阅' => '输入名称和订阅地址，下次预演或同步时读取该来源。',
     '修改订阅地址' => '保留订阅名称，更换用于拉取节点的地址。',
     '删除订阅' => '打开确认提示，移除该来源后，下次生成配置时会排除它。',
-    '＋ 添加域名' => '让这个域名及其子域名匹配 Proxies 策略组，下次同步后生效。',
+    '＋ 添加域名' => '让这个域名及其子域名使用当前接管海外规则的分组，下次同步后生效。',
     '查询域名会走哪一组' => '输入域名，比较待生成规则和已同步配置的匹配结果。',
     '检测内核与控制器' => '读取内核版本，并尝试连接控制器来检查本机服务状态。',
     '更换内核路径' => '查看当前路径，并选择用于检测节点和校验配置的 Mihomo 可执行文件。',
@@ -35,7 +35,8 @@ module PilotNavigation
     '开始检测并同步' => '重新读取订阅、检测节点并校验配置，成功后加载到 ClashX。',
     '开始预演' => '检测节点并预览配置变化，当前运行的配置保持不变。',
     '选择导出路径' => '将经过校验的配置写入你选择的 YAML 文件。',
-    '继续同步到 ClashX' => '重新检测后加载配置；如果与预演不同，会再次请求确认。',
+    '应用这份预演配置' => '五分钟内加载刚刚校验的配置，不重复拉取订阅或探测节点。',
+    '重新检测并同步' => '重新检测后加载配置；如果与预演不同，会再次请求确认。',
     '查看节点结果' => '筛选本次检测结果，并查看单个节点的探测详情。',
     '全部节点' => '列出本轮所有候选节点，可继续选择一项查看详情。',
     '普通可用节点' => '只看通过普通连通性检测的节点。',
@@ -62,7 +63,7 @@ module PilotNavigation
     when :settings then SETTINGS_ITEMS
     when :history then HISTORY_ITEMS
     when :subs then ['＋ 添加订阅'] + (entries || subscriptions.map { |s| s.fetch('name') })
-    when :domains then ['＋ 添加域名', '查询域名会走哪一组'] + (entries || proxy_domains)
+    when :domains then ['＋ 添加域名', '查询域名会走哪一组', '管理直连与拒绝规则'] + (entries || proxy_domains)
     when :groups
       ['＋ 新建策略组'] + (entries || custom_groups).map { |g| "#{g['name']} · #{PilotProfile::STRATEGIES[g['type']]} · #{g['domains'].size} 个域名" }
     else [DIRECT_ITEMS.fetch(action)]
