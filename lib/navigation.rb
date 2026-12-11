@@ -32,7 +32,7 @@ module PilotNavigation
     '查看运行摘要与订阅缓存' => '查看最近同步时间，以及各订阅的缓存节点数和更新时间。',
     '查看最近节点详情' => '查看上次检测的连通性、延迟、出口地区和 Ai 入选原因。',
     '回退到上一份配置' => '确认后校验并重新加载上一版配置，保留当前订阅和分组设置。',
-    '开始检测并同步' => '重新读取订阅、检测节点并校验配置，成功后加载到 ClashX。',
+    '开始检测并同步' => '检测本机 Mihomo 应用，重新读取订阅并校验配置后加载到所选应用。',
     '开始预演' => '检测节点并预览配置变化，当前运行的配置保持不变。',
     '选择导出路径' => '将经过校验的配置写入你选择的 YAML 文件。',
     '应用这份预演配置' => '五分钟内加载刚刚校验的配置，不重复拉取订阅或探测节点。',
@@ -71,6 +71,7 @@ module PilotNavigation
     case action
     when :settings then SETTINGS_ITEMS
     when :history then HISTORY_ITEMS
+    when :profiles then ['新建空白配置', '复制当前配置', '切换编辑配置', '重命名当前配置']
     when :addresses then PilotSubscriptionAddressMenu::ADDRESS_ITEMS
     when :subs then ['＋ 添加订阅'] + (entries || subscriptions.map { |s| s.fetch('name') })
     when :domains then ['＋ 添加域名', '查询域名会走哪一组', '管理直连与拒绝规则'] + (entries || proxy_domains)

@@ -35,7 +35,7 @@ module PilotSchedule
       minutes = options.fetch(:minutes, 60)
       raise '间隔必须为正整数分钟' unless minutes.positive?
       raise '定时任务已存在，如需更改请先运行 schedule remove' if loaded || File.exist?(path)
-      raise '请先配置订阅和有效的内核路径' unless File.file?(REGISTRY) && File.executable?(CORE)
+      raise '请先配置订阅和有效的内核路径' unless File.file?(File.join(STATE, 'subscriptions.json')) && File.executable?(CORE)
       write_private(path, plist(minutes))
       unless system('/bin/launchctl', 'bootstrap', domain, path)
         File.unlink(path)

@@ -2,7 +2,7 @@
 
 module PilotRunState
   def history
-    path = File.join(STATE, 'menu-history.json')
+    path = File.join(profile_state, 'menu-history.json')
     File.file?(path) ? JSON.parse(File.read(path)) : {}
   rescue JSON::ParserError
     warn '运行摘要损坏，下次操作后将重新生成。'
@@ -10,15 +10,15 @@ module PilotRunState
   end
 
   def record(result)
-    FileUtils.mkdir_p(STATE, mode: 0700)
-    File.open(File.join(STATE, 'history.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+    FileUtils.mkdir_p(profile_state, mode: 0700)
+    File.open(File.join(profile_state, 'history.lock'), File::RDWR | File::CREAT, 0600) do |lock|
       lock.flock(File::LOCK_EX)
       data = history
       details = result.delete('details')
       data['detection'] = {'time' => result['time'], 'details' => details} if details
       data['last'] = result
       data['sync'] = result['time'] if result['loaded']
-      write_private(File.join(STATE, 'menu-history.json'), JSON.generate(data))
+      write_private(File.join(profile_state, 'menu-history.json'), JSON.generate(data))
     end
   rescue IOError, SystemCallError, JSON::ParserError
     warn '本次运行摘要未能保存。'
@@ -47,7 +47,7 @@ module PilotRunState
   end
 
   def base_path
-    path = File.join(STATE, 'base.yaml')
+    path = File.join(profile_state, 'base.yaml')
     File.file?(path) ? path : DEFAULT_BASE
   end
 
@@ -59,15 +59,15 @@ module PilotRunState
   end
 
   def preview_inputs
-    base = File.join(STATE, 'base.yaml')
-    paths = [REGISTRY, PROXY_DOMAINS, base_path, base, group_path, File.join(STATE, 'groups.json'),
-             File.join(STATE, 'domain-overrides.json'), TARGET]
+    base = File.join(profile_state, 'base.yaml')
+    paths = [registry_path, proxy_domains_path, base_path, base, group_path, File.join(profile_state, 'groups.json'),
+             File.join(profile_state, 'domain-overrides.json'), TARGET]
     [paths.uniq.map { |p| [p, File.file?(p) ? Digest::SHA256.file(p).hexdigest : nil] },
      CORE, File.stat(CORE).mtime.to_f, active_port]
   end
 
   def domain_overrides
-    path = File.join(STATE, 'domain-overrides.json')
+    path = File.join(profile_state, 'domain-overrides.json')
     return JSON.parse(File.read(path)) if File.file?(path)
     %w[51talk.com 51talk.biz 51talk].map do |value|
       {'kind' => value.include?('.') ? 'DOMAIN-SUFFIX' : 'DOMAIN-KEYWORD', 'target' => 'DIRECT', 'value' => value}

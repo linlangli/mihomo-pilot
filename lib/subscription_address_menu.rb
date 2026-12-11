@@ -12,13 +12,15 @@ module PilotSubscriptionAddressMenu
       name = ask('输入新订阅地址的名称')
       raise '名称须在 1 到 80 个字符内，且不能包含控制字符。' unless name.length.between?(1, 80) && !name.match?(/[[:cntrl:]]/)
       raise '已有同名订阅地址，请使用其他名称。' if entries.any? { |entry| entry['name'] == name }
-      data = execute_pipeline('publish', {})
-      show_subscription_address(publishing_request('POST', payload: {'name' => name, 'yaml' => data}))
+      id = choose_profile('选择要发布到此订阅地址的配置')
+      return unless id
+      data = with_profile(id) { execute_pipeline('publish', {}) }
+      show_subscription_address(create_publication(name, data, id))
     when 1
       entry = pick_subscription_address('选择要更新的订阅地址')
       return unless entry
 
-      data = execute_pipeline('publish', {})
+      data = with_profile(publication_profile(entry)) { execute_pipeline('publish', {}) }
       publishing_request('PUT', id: entry.fetch('id'), payload: {'yaml' => data})
       puts '已更新配置，原订阅地址继续有效。'
       pause
@@ -49,8 +51,9 @@ module PilotSubscriptionAddressMenu
     when 7
       entry = pick_subscription_address('选择要开启或关闭自动更新的订阅地址')
       return unless entry
-      action = entry['publisher'] == publisher_id ? 'unsubscribe' : 'subscribe'
-      publishing_request('PATCH', id: entry.fetch('id'), payload: {'action' => action, 'publisher' => publisher_id})
+      owner = publisher_id(publication_profile(entry))
+      action = entry['publisher'] == owner ? 'unsubscribe' : 'subscribe'
+      publishing_request('PATCH', id: entry.fetch('id'), payload: {'action' => action, 'publisher' => owner})
       puts action == 'subscribe' ? '已开启此订阅的自动更新。' : '已关闭此订阅的自动更新，可随时手动更新。'
       pause
     when 8
@@ -66,7 +69,14 @@ module PilotSubscriptionAddressMenu
       pause
       return
     end
-    choice = menu(title, entries.map { |entry| "#{entry.fetch('name')} · #{entry['paused'] == 1 ? '暂停' : '可下载'} · #{entry['publisher'] == publisher_id ? '自动更新' : '手动更新'} · #{entry.fetch('updated_at')}" })
+    profiles = saved_profiles
+    labels = entries.map do |entry|
+      id = publication_profile(entry)
+      state = entry['paused'] == 1 ? '暂停' : '可下载'
+      refresh = entry['publisher'] == publisher_id(id) ? '自动更新' : '手动更新'
+      "#{entry.fetch('name')} · #{profiles.fetch(id, '配置已丢失')} · #{state} · #{refresh} · #{entry.fetch('updated_at')}"
+    end
+    choice = menu(title, labels)
     entries[choice] if choice
   end
 

@@ -6,11 +6,13 @@ require 'uri'
 require 'tmpdir'
 require 'fileutils'
 require_relative '../lib/profile'
+require_relative '../lib/saved_profiles'
 require_relative '../lib/run_state'
 require_relative '../lib/schedule'
 
 class PolicyTest < Minitest::Test
   include PilotProfile
+  include PilotSavedProfiles
   include PilotRunState
 
   def setup

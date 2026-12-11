@@ -318,6 +318,39 @@ Dir.mktmpdir('pilot-flow-') do |dir|
             wait.call('订阅地址已删除'); wait.call('按回车继续')
             raise '已删除的地址仍可下载' unless http.get(path).code == '404'
             w.puts
+            choose.call(10); choose.call(2)
+            wait.call('输入新配置名称'); w.puts '视频配置'
+            choose.call(5); choose.call(1)
+            wait.call('输入完整域名'); w.puts 'video-profile.example.net'
+            wait.call('按回车继续'); w.puts
+            choose.call(10); choose.call(3); choose.call(1)
+            choose.call(9); choose.call(1)
+            wait.call('输入新订阅地址的名称'); w.puts '视频地址'
+            choose.call(2); choose.call(1)
+            video_path = wait.call(%r{http://127\.0\.0\.1:\d+(/subscriptions/[A-Za-z0-9_-]{43}\.yaml)})[1]
+            wait.call('按回车继续')
+            rule = 'DOMAIN-SUFFIX,video-profile.example.net,Proxies'
+            raise '订阅未采用所选配置' unless http.get(video_path).body.include?(rule)
+            w.puts
+            choose.call(9); choose.call(2); choose.call(1)
+            wait.call('原订阅地址继续有效'); wait.call('按回车继续'); w.puts
+            raise '更新地址误用了默认配置' unless http.get(video_path).body.include?(rule)
+            choose.call(1); choose.call(2)
+            wait.call('已生成并加载'); wait.call('按回车继续'); w.puts
+            raise '同步未采用所选配置' unless File.read(target_path).include?(rule)
+            raise '配置之间的规则未隔离' if File.read(File.join(state, 'proxy-domains.json')).include?('video-profile')
+            choose.call(9); choose.call(8); choose.call(1)
+            wait.call('已开启此订阅'); wait.call('按回车继续'); w.puts
+            choose.call(10); choose.call(3); choose.call(2)
+            choose.call(5); choose.call(1)
+            wait.call('输入完整域名'); w.puts 'refresh-profile.example.net'
+            wait.call('按回车继续'); w.puts
+            choose.call(10); choose.call(4)
+            wait.call('输入新的配置名称'); w.puts '视频新名称'
+            choose.call(9); choose.call(9)
+            wait.call('已更新 1 个订阅地址'); wait.call('按回车继续')
+            raise '改名后自动刷新丢失绑定' unless http.get(video_path).body.include?('DOMAIN-SUFFIX,refresh-profile.example.net,Proxies')
+            w.puts
             choose.call(0)
             r.read rescue nil
             Process.wait(pid)
@@ -353,6 +386,51 @@ Dir.mktmpdir('pilot-flow-') do |dir|
     running = JSON.parse(Net::HTTP.new('127.0.0.1', controller_port, nil).get('/proxies').body).fetch('proxies')
     raise 'Clash 中保留了失效节点' if running.keys.any? { |name| name.include?('测试来源 |') }
     raise '空分组应拒绝连接' unless %w[应用代理 自动切换].all? { |name| running.fetch(name)['all'] == ['REJECT'] }
+    detection_fixture = File.join(dir, 'discovery.rb')
+    File.write(detection_fixture, <<~RUBY)
+      TracePoint.new(:end) do |event|
+        next unless event.self.to_s == 'PilotMihomoClients'
+        event.disable
+        PilotMihomoClients.prepend(Module.new do
+          def running_mihomo_clients
+            super.select { |client| client[:root] == #{home.inspect} }
+          end
+        end)
+      end.enable
+    RUBY
+    no_configured_port = TCPServer.open('127.0.0.1', 0) { |s| s.addr[1] }
+    detected_env = env.merge('TERM' => 'dumb', 'OFFERPILOT_API_PORT' => no_configured_port.to_s,
+                             'RUBYOPT' => "#{env.fetch('RUBYOPT')} -r#{detection_fixture}")
+    initial_bytes = File.binread(initial)
+    [true, false].each do |running_kernel|
+      unless running_kernel
+        Process.kill('TERM', kernel)
+        Process.wait(kernel)
+        kernel = nil
+      end
+      PTY.spawn(detected_env, binary) do |r, w, pid|
+        Timeout.timeout(20) do
+          wait = ->(str) { r.expect(str, 8) || raise("未出现：#{str}") }
+          wait.call('输入编号'); w.puts 1
+          wait.call('选择要立即同步'); wait.call('输入编号'); w.puts 1
+          if running_kernel
+            wait.call('同步目标：')
+            wait.call('已生成并加载'); wait.call('按回车继续')
+            detected = YAML.load_file(File.join(home, 'mihomo-pilot.yaml'))
+            raise '控制器地址未保留' unless detected['external-controller'] == base['external-controller']
+            raise '客户端原配置被覆盖' unless File.binread(initial) == initial_bytes
+          else
+            wait.call('未识别到可同步的本机 Mihomo 应用')
+            wait.call('按回车继续')
+          end
+          w.puts
+          wait.call('输入编号'); w.puts 0
+          r.read rescue nil
+          Process.wait(pid)
+        end
+      end
+    end
+    puts '通过：自动发现独立 Mihomo、保留客户端源配置、未找到目标时提示。'
     puts '通过：旧缓存重新检测、不可用节点从真实控制器移除、全失效时拒绝代理流量、CLI 状态。'
     puts '通过：自定义组向导、子域名查询、预演差异确认、真实控制器加载与回退。'
     puts '通过：编号菜单、代理域名、导出与 sub / build / sync 原有命令。'

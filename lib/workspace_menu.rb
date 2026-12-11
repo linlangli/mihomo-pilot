@@ -166,8 +166,8 @@ module WorkspaceMenu
 
   def save_group_change(initial, updated)
     validate_groups(updated)
-    FileUtils.mkdir_p(STATE, mode: 0700)
-    File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+    FileUtils.mkdir_p(profile_state, mode: 0700)
+    File.open(File.join(profile_state, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
       raise '另一个任务正在运行' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
       raise '分组已在其他窗口修改，请重新打开。' unless custom_groups == initial
       write_private(group_path, JSON.pretty_generate(updated))

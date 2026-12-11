@@ -11,6 +11,8 @@
     "lib/navigation.rb",
     "lib/terminal_table.rb",
     "lib/profile.rb",
+    "lib/mihomo_clients.rb",
+    "lib/saved_profiles.rb",
     "lib/run_state.rb",
     "lib/schedule.rb",
     "lib/workspace_menu.rb",

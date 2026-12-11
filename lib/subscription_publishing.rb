@@ -70,18 +70,52 @@ module PilotSubscriptionPublishing
     raise '订阅服务器返回的内容无效，或本机服务器设置文件损坏。'
   end
 
-  def publisher_id
-    Digest::SHA256.hexdigest([Socket.gethostname, STATE, publishing_settings.fetch('url')].join("\0"))
+  def publisher_id(id = profile_id)
+    parts = [Socket.gethostname, STATE, publishing_settings.fetch('url')]
+    parts << id unless id == PilotSavedProfiles::DEFAULT_PROFILE
+    Digest::SHA256.hexdigest(parts.join("\0"))
+  end
+
+  def publication_bindings
+    path = File.join(STATE, 'publication-profiles.json')
+    File.file?(path) ? JSON.parse(File.read(path)) : {}
+  end
+
+  def publication_profile(entry)
+    origin = publishing_origin(publishing_settings.fetch('url')).to_s
+    publication_bindings.dig(origin, entry.fetch('id')) || PilotSavedProfiles::DEFAULT_PROFILE
+  end
+
+  def create_publication(name, data, id)
+    origin = publishing_origin(publishing_settings.fetch('url')).to_s
+    with_profile_catalog_lock do
+      bindings = publication_bindings
+      entry = publishing_request('POST', payload: {'name' => name, 'yaml' => data})
+      (bindings[origin] ||= {})[entry.fetch('id')] = id
+      write_private(File.join(STATE, 'publication-profiles.json'), JSON.pretty_generate(bindings))
+      entry
+    end
   end
 
   def refresh_publications
-    owner = publisher_id
     entries = publishing_request('GET')
-    return puts '暂无可刷新的订阅地址（需开启本机自动更新且未暂停）。' unless entries.any? { |e| e['publisher'] == owner && e['paused'] == 0 }
+    updated = 0
+    failed = []
+    saved_profiles.each do |id, name|
+      owner = publisher_id(id)
+      next unless entries.any? { |entry| entry['publisher'] == owner && entry['paused'] == 0 }
 
-    data = execute_pipeline('publish', {})
-    result = publishing_request('PUT', payload: {'publisher' => owner, 'yaml' => data})
-    puts "已更新 #{result.fetch('updated')} 个订阅地址。"
+      begin
+        data = with_profile(id) { execute_pipeline('publish', {}) }
+        result = publishing_request('PUT', payload: {'publisher' => owner, 'yaml' => data})
+        updated += result.fetch('updated')
+      rescue StandardError => error
+        warn "配置「#{name}」更新失败：#{safe_run_error(error)}"
+        failed << name
+      end
+    end
+    puts "已更新 #{updated} 个订阅地址。"
+    raise '部分配置更新失败，相关订阅继续使用已发布的版本。' unless failed.empty?
   end
 
   def published_url(entry)

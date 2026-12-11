@@ -10,9 +10,9 @@ class PilotMenu
   include PilotSubscriptionAddressMenu
   include PilotNavigation
   SETTINGS = File.expand_path('~/.config/mihomo-pilot/menu-settings.json')
-  LABELS = {sync: '立即同步到 ClashX', preview: '预演并检查配置', build: '导出配置文件',
+  LABELS = {sync: '立即同步到 Mihomo 应用', preview: '预演并检查配置', build: '导出配置文件',
             subs: '管理订阅', domains: '管理域名分流', history: '查看最近结果与缓存',
-            settings: '设置与诊断', groups: '管理策略组', addresses: '订阅地址管理', add: '添加第一个订阅'}.freeze
+            settings: '设置与诊断', groups: '管理策略组', addresses: '订阅地址管理', profiles: '管理配置', add: '添加第一个订阅'}.freeze
 
   def self.settings
     return {} unless File.file?(SETTINGS)
@@ -51,7 +51,7 @@ class PilotMenu
     actions = LABELS.keys - [:add]
     actions.unshift(:add) if items.empty?
     default = items.any? && !recent['sync'] ? actions.index(:preview) : 0
-    heading = "Mihomo Pilot\n\n订阅 #{items.size} 个   最近成功同步：#{recent['sync'] || '尚未同步'}"
+    heading = "Mihomo Pilot\n\n配置 #{saved_profiles.fetch(profile_id)}   订阅 #{items.size} 个   最近成功同步：#{recent['sync'] || '尚未同步'}"
     last = recent['last']
     if last && last.key?('passed')
       heading += "\n最近检测 #{last['time']}   可用 #{last['passed']} / #{last['candidates']}   日本 Ai 候选 #{last['ai']}"
@@ -73,6 +73,14 @@ class PilotMenu
     when :history then show_history
     when :settings then settings_menu
     when :groups then group_menu
+    when :profiles then manage_saved_profiles
+    when :sync
+      id = choose_profile('选择要立即同步到 Mihomo 应用 的配置')
+      return unless id
+      client = choose_sync_client
+      return unless client
+      puts "同步目标：#{client.fetch(:name)}"
+      with_sync_client(client[:source] && client) { with_profile(id) { pipeline_menu(:sync) } }
     when :addresses then subscription_address_menu
     else pipeline_menu(actions[choice])
     end
@@ -212,12 +220,12 @@ class PilotMenu
       return unless menu('仍要保存代理域名？', ['取消', '确认保存']) == 1
     end
     return if i.positive? && menu("删除代理域名 #{domain}？", ['保留', '确认删除']) != 1
-    FileUtils.mkdir_p(STATE, mode: 0700)
-    File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+    FileUtils.mkdir_p(profile_state, mode: 0700)
+    File.open(File.join(profile_state, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
       raise '另一个任务正在运行' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
       current = proxy_domains
       updated = i.zero? ? current | [domain] : current - [domain]
-      write_private(PROXY_DOMAINS, JSON.pretty_generate(updated))
+      write_private(proxy_domains_path, JSON.pretty_generate(updated))
     end
     puts '代理域名清单已保存。'
     pause
@@ -266,11 +274,11 @@ class PilotMenu
       return unless menu("#{value} → #{rule['target']}，保存规则？", ['确认保存', '取消']) == 0
       current ? updated[i - 1] = rule : updated << rule
     end
-    FileUtils.mkdir_p(STATE, mode: 0700)
-    File.open(File.join(STATE, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
+    FileUtils.mkdir_p(profile_state, mode: 0700)
+    File.open(File.join(profile_state, 'sync.lock'), File::RDWR | File::CREAT, 0600) do |lock|
       raise '另一个任务正在运行' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
       raise '规则已变化，请重新打开。' unless initial == domain_overrides
-      write_private(File.join(STATE, 'domain-overrides.json'), JSON.pretty_generate(updated))
+      write_private(File.join(profile_state, 'domain-overrides.json'), JSON.pretty_generate(updated))
     end
     puts '规则已保存。'
     pause
@@ -291,7 +299,7 @@ class PilotMenu
     print_source_status(last) if last
     puts(last ? "最近操作：#{last['time']}  #{last['action']} · #{last['status']}" : '暂无运行记录')
     subscriptions.each do |sub|
-      path = File.join(STATE, 'cache', Digest::SHA256.hexdigest(sub.fetch('url')) + '.json')
+      path = File.join(profile_state, 'cache', Digest::SHA256.hexdigest(sub.fetch('url')) + '.json')
       cache = File.file?(path) && JSON.parse(File.read(path))
       puts "#{sub['name']}：#{cache ? "#{cache.fetch('nodes').size} 个缓存节点 · #{Time.at(cache.fetch('time')).strftime('%F %R')}" : '尚无缓存'}"
     end

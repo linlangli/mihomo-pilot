@@ -51,12 +51,12 @@ module PilotProfile
   end
 
   def group_path
-    File.join(STATE, 'policies.json')
+    File.join(profile_state, 'policies.json')
   end
 
   def custom_groups
     return JSON.parse(File.read(group_path)) if File.file?(group_path)
-    legacy = File.join(STATE, 'groups.json')
+    legacy = File.join(profile_state, 'groups.json')
     default_groups + (File.file?(legacy) ? JSON.parse(File.read(legacy)) : [])
   end
 
