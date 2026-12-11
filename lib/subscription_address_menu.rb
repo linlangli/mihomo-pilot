@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module PilotSubscriptionAddressMenu
-  ADDRESS_ITEMS = ['生成新订阅地址', '更新订阅地址', '删除订阅地址', '查看或复制订阅地址', '配置订阅服务器'].freeze
+  ADDRESS_ITEMS = ['生成新订阅地址', '更新订阅地址', '删除订阅地址', '查看或复制订阅地址', '配置订阅服务器', '暂停或恢复订阅地址', '更换订阅链接（旧链接失效）', '开启或关闭订阅自动更新', '立即更新所有已开启自动更新的订阅'].freeze
 
   def subscription_address_menu
     origin = publishing_origin(publishing_settings.fetch('url'))
@@ -34,6 +34,28 @@ module PilotSubscriptionAddressMenu
       show_subscription_address(publishing_request('GET', id: entry.fetch('id'))) if entry
     when 4
       configure_subscription_server(origin)
+    when 5
+      entry = pick_subscription_address('选择要暂停或恢复的订阅地址（影响所有使用此链接的客户端）')
+      return unless entry
+      action = entry['paused'] == 1 ? 'resume' : 'pause'
+      publishing_request('PATCH', id: entry.fetch('id'), payload: {'action' => action})
+      puts action == 'pause' ? '已暂停，原链接暂时无法下载。' : '已恢复原链接。'
+      pause
+    when 6
+      entry = pick_subscription_address('选择要更换链接的订阅地址')
+      return unless entry && menu("重置「#{entry['name']}」后，所有使用旧链接的客户端都需要重新导入。", ['取消', '确认重置']) == 1
+      publishing_request('PATCH', id: entry.fetch('id'), payload: {'action' => 'rotate'})
+      show_subscription_address(publishing_request('GET', id: entry.fetch('id')))
+    when 7
+      entry = pick_subscription_address('选择要开启或关闭自动更新的订阅地址')
+      return unless entry
+      action = entry['publisher'] == publisher_id ? 'unsubscribe' : 'subscribe'
+      publishing_request('PATCH', id: entry.fetch('id'), payload: {'action' => action, 'publisher' => publisher_id})
+      puts action == 'subscribe' ? '已开启此订阅的自动更新。' : '已关闭此订阅的自动更新，可随时手动更新。'
+      pause
+    when 8
+      refresh_publications
+      pause
     end
   end
 
@@ -44,7 +66,7 @@ module PilotSubscriptionAddressMenu
       pause
       return
     end
-    choice = menu(title, entries.map { |entry| "#{entry.fetch('name')} · #{entry.fetch('updated_at')}" })
+    choice = menu(title, entries.map { |entry| "#{entry.fetch('name')} · #{entry['paused'] == 1 ? '暂停' : '可下载'} · #{entry['publisher'] == publisher_id ? '自动更新' : '手动更新'} · #{entry.fetch('updated_at')}" })
     entries[choice] if choice
   end
 

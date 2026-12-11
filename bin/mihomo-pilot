@@ -26,6 +26,7 @@ HELP = <<~TEXT
   mihomo-pilot build [-o FILE] [--core FILE] [--state-dir DIR] [--home DIR]
   mihomo-pilot sync [--core FILE] [--state-dir DIR] [--home DIR] [--dry-run]
 
+  mihomo-pilot publish-refresh [--state-dir DIR] [--home DIR] [--core FILE]
   mihomo-pilot status [--json] [--state-dir DIR]
   mihomo-pilot schedule install|remove|status [--minutes N] [--core FILE] [--home DIR] [--state-dir DIR]
 
@@ -45,7 +46,7 @@ elsif command == '--version'
   puts JSON.parse(File.read(File.expand_path('../package.json', __dir__))).fetch('version')
   exit
 end
-abort HELP unless interactive || %w[build sync sub status schedule].include?(command)
+abort HELP unless interactive || %w[build sync sub status schedule publish-refresh].include?(command)
 options = {}
 begin
   OptionParser.new do |parser|
@@ -63,7 +64,7 @@ rescue OptionParser::ParseError => e
   abort "#{e.message}\n#{HELP}"
 end
 
-if interactive || %w[status schedule].include?(command)
+if interactive || %w[status schedule publish-refresh].include?(command)
   require_relative '../lib/menu'
   options = PilotMenu.settings.merge(options)
 end
@@ -624,7 +625,10 @@ def run_pipeline(command, output, dry, backup_digest = nil)
   ai_names = ai_names.map { |name| display_names.fetch(name, name) }
   puts "Ai 首选 #{ai_names.first}，备用 #{ai_names.size - 1} 个节点" unless ai_names.empty?
   config = build_config(nodes, ai_names)
-  config = published_profile(config) if command == 'publish'
+  if command == 'publish'
+    raise '没有可用节点，已保留服务器上的配置。' if config.fetch('proxies', []).empty?
+    config = published_profile(config)
+  end
   data = YAML.dump(config)
   candidate = File.join(ROOT, ".mihomo-pilot-#{Process.pid}.yaml")
   begin
@@ -739,6 +743,8 @@ end
 begin
   if interactive
     PilotMenu.new.run
+  elsif command == 'publish-refresh'
+    refresh_publications
   elsif command == 'status'
     show_status(options[:json])
   elsif command == 'schedule'

@@ -261,7 +261,7 @@ Dir.mktmpdir('pilot-flow-') do |dir|
           Timeout.timeout(40) do
             wait = ->(str) { r.expect(str, 8) || raise("未出现：#{str}") }
             choose = ->(n) { wait.call('输入编号'); w.puts n }
-            choose.call(9); wait.call('subscriptions.example.invalid')
+            choose.call(9); wait.call('mihomo.offerpilot.life')
             choose.call(5); wait.call('输入订阅服务器地址'); w.puts origin
             wait.call('输入服务器管理密钥'); w.puts key
             wait.call('设置已保存'); wait.call('按回车继续'); w.puts
@@ -295,6 +295,24 @@ Dir.mktmpdir('pilot-flow-') do |dir|
             second = http.get(path)
             raise '原地址未更新' unless second.code == '200' && second.body.include?('DOMAIN-SUFFIX,published.example.com,Proxies')
             raise '发布改变了本地运行配置' unless original == File.binread(target_path)
+            endpoint = "#{api}/#{entries.first.fetch('id')}"
+            json_auth = admin.merge('Content-Type' => 'application/json')
+            change = lambda do |action, fields = {}|
+              result = http.patch(endpoint, JSON.generate(fields.merge('action' => action)), json_auth)
+              raise "设备操作失败：#{action}" unless result.code == '204'
+            end
+            change.call('pause')
+            raise '暂停链接仍可下载' unless http.get(path).code == '404'
+            change.call('resume')
+            raise '恢复链接失败' unless http.get(path).code == '200'
+            change.call('rotate')
+            raise '旧令牌仍有效' unless http.get(path).code == '404'
+            token = JSON.parse(http.get(endpoint, admin).body).fetch('token')
+            path = "/subscriptions/#{token}.yaml"
+            owner = 'a' * 64
+            change.call('subscribe', {'publisher' => owner})
+            updated = http.put(api, JSON.generate('publisher' => owner, 'yaml' => first.body.dup.force_encoding('UTF-8')), json_auth)
+            raise '批量更新失败' unless JSON.parse(updated.body)['updated'] == 1 && http.get(path).body == first.body
             w.puts
             choose.call(9); choose.call(3); choose.call(1); choose.call(2)
             wait.call('订阅地址已删除'); wait.call('按回车继续')

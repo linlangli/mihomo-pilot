@@ -3,7 +3,7 @@
 require 'openssl'
 
 module PilotSubscriptionPublishing
-  SERVER_PLACEHOLDER = 'https://subscriptions.example.invalid'
+  DEFAULT_PUBLISHING_ORIGIN = 'https://mihomo.offerpilot.life'
   API_PATH = '/api/v1/subscriptions'
   ID_PATTERN = /\A[0-9a-f]{32}\z/
   TOKEN_PATTERN = /\A[A-Za-z0-9_-]{43}\z/
@@ -26,7 +26,7 @@ module PilotSubscriptionPublishing
   end
 
   def publishing_settings
-    return {'url' => SERVER_PLACEHOLDER} unless File.file?(publishing_settings_path)
+    return {'url' => DEFAULT_PUBLISHING_ORIGIN} unless File.file?(publishing_settings_path)
 
     JSON.parse(File.read(publishing_settings_path))
   end
@@ -68,6 +68,20 @@ module PilotSubscriptionPublishing
     raise '无法连接订阅服务器，请检查服务器地址、网络及 HTTPS 证书。'
   rescue JSON::ParserError
     raise '订阅服务器返回的内容无效，或本机服务器设置文件损坏。'
+  end
+
+  def publisher_id
+    Digest::SHA256.hexdigest([Socket.gethostname, STATE, publishing_settings.fetch('url')].join("\0"))
+  end
+
+  def refresh_publications
+    owner = publisher_id
+    entries = publishing_request('GET')
+    return puts '暂无可刷新的订阅地址（需开启本机自动更新且未暂停）。' unless entries.any? { |e| e['publisher'] == owner && e['paused'] == 0 }
+
+    data = execute_pipeline('publish', {})
+    result = publishing_request('PUT', payload: {'publisher' => owner, 'yaml' => data})
+    puts "已更新 #{result.fetch('updated')} 个订阅地址。"
   end
 
   def published_url(entry)

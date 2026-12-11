@@ -120,7 +120,7 @@ mihomo-pilot schedule remove
 - **更新订阅地址**。选择已有地址，发布最新配置。URL 保持有效，客户端刷新同一个地址即可。未通过校验的配置不会上传，服务器会完整替换已发布的文件。
 - **删除订阅地址**。撤销下载链接。设备已经下载的配置仍保留在设备上。
 - **查看或复制订阅地址**。可以显示或复制 URL，安装 `qrencode` 后也可以显示二维码。
-- **配置订阅服务器**。初始占位为 `https://subscriptions.example.invalid`。部署后填写实际 HTTPS 根地址和管理密钥。设置保存在当前数据目录的 `subscription-server.json`，权限为 0600。
+- **配置订阅服务器**。默认服务器为 `https://mihomo.offerpilot.life`。部署后填写实际 HTTPS 根地址和管理密钥。设置保存在当前数据目录的 `subscription-server.json`，权限为 0600。
 
 发布版包含节点、策略组、分流规则和规则集。客户端负责本机 DNS、监听端口和控制器设置。远程规则集使用 URL，发布版会移除其本机缓存路径。使用本地文件的规则集需要先改成可从设备访问的 HTTP(S) 规则集，或改成内联规则。生成与更新操作和本机 ClashX 的同步各自执行。手机和电脑可以独立设置刷新时间，Mac 离线时服务器仍提供最近一版。
 
@@ -139,3 +139,9 @@ npm 的 Trusted Publisher 配置为 GitHub 用户 linlangli、仓库 mihomo-pilo
 ## 验证
 
 `ruby test/policies.rb` 运行不依赖网络的策略测试。`MIHOMO_CORE=/path/to/mihomo ruby test/menu_flow.rb` 用临时目录、本地订阅服务和真实内核验证交互菜单、缓存重测、预演、加载和回退。推送 main、提交 PR 以及发版时都会运行这些测试。
+
+### 跨设备刷新
+
+在「订阅地址管理」里生成订阅地址，同一地址可以供多个客户端共用，再选择「查看或复制订阅地址」，将链接作为远程配置导入兼容 Mihomo YAML 的客户端。「暂停」让链接暂时无法下载，「恢复」重新启用同一个链接。「重置」会更换令牌，所有使用旧链接的客户端都需要重新导入。已经下载的配置副本仍保存在设备上。
+
+为订阅地址开启自动更新后，`mihomo-pilot publish-refresh` 会检测一次节点，校验成功后统一更新由本机自动更新且未暂停的订阅地址。当前部署通过 macOS LaunchAgent `io.mihomo-pilot.publish-refresh` 每小时执行。Mac 离线时服务器继续分发上一次成功发布的版本。设备是否立即获取更新，取决于其客户端的刷新设置。

@@ -46,6 +46,11 @@ class SubscriptionStore:
                     updated_at TEXT NOT NULL
                 )
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(subscriptions)")}
+            if "paused" not in columns:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+            if "publisher" not in columns:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN publisher TEXT")
         self.path.chmod(0o600)
 
     def connect(self):
@@ -56,7 +61,7 @@ class SubscriptionStore:
     def list_entries(self):
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute(
-                "SELECT id, name, updated_at FROM subscriptions ORDER BY name"
+                "SELECT id, name, updated_at, paused, publisher FROM subscriptions ORDER BY name"
             )]
 
     def create(self, name, profile):
@@ -99,9 +104,32 @@ class SubscriptionStore:
             if not result.rowcount:
                 raise RequestError(404)
 
+    def change(self, entry_id, data):
+        action = data.get("action")
+        with closing(self.connect()) as db, db:
+            if action in ("pause", "resume"):
+                result = db.execute("UPDATE subscriptions SET paused=? WHERE id=?", (int(action == "pause"), entry_id))
+            elif action == "rotate":
+                result = db.execute("UPDATE subscriptions SET token=? WHERE id=?", (secrets.token_urlsafe(32), entry_id))
+            elif action in ("subscribe", "unsubscribe"):
+                owner = data.get("publisher")
+                if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner):
+                    raise RequestError(400)
+                result = db.execute("UPDATE subscriptions SET publisher=? WHERE id=?",
+                                    (owner if action == "subscribe" else None, entry_id))
+            else:
+                raise RequestError(400)
+            if not result.rowcount:
+                raise RequestError(404)
+
+    def refresh(self, publisher, profile):
+        with closing(self.connect()) as db, db:
+            return db.execute("UPDATE subscriptions SET profile=?, updated_at=? WHERE publisher=? AND paused=0",
+                              (profile, timestamp(), publisher)).rowcount
+
     def download(self, token):
         with closing(self.connect()) as db:
-            entry = db.execute("SELECT profile FROM subscriptions WHERE token = ?", (token,)).fetchone()
+            entry = db.execute("SELECT profile FROM subscriptions WHERE token = ? AND paused = 0", (token,)).fetchone()
         if entry is None:
             raise RequestError(404)
         return entry["profile"]
@@ -130,7 +158,7 @@ class SubscriptionHandler(BaseHTTPRequestHandler):
     def reply_json(self, status, payload):
         self.reply(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    def read_payload(self):
+    def read_payload(self, profile_required=True):
         if self.headers.get_content_type() != "application/json":
             raise RequestError(415)
         if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
@@ -142,6 +170,10 @@ class SubscriptionHandler(BaseHTTPRequestHandler):
             raise RequestError(413)
         try:
             data = json.loads(self.rfile.read(int(size)).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError
+            if not profile_required:
+                return data
             profile = data["yaml"]
             if not isinstance(profile, str) or not profile.strip():
                 raise ValueError
@@ -175,7 +207,16 @@ class SubscriptionHandler(BaseHTTPRequestHandler):
 
     def dispatch_admin(self, entry_id):
         store = self.server.store
-        if self.command == "GET":
+        if self.command == "PATCH" and entry_id:
+            store.change(entry_id, self.read_payload(False))
+            self.reply(204)
+        elif self.command == "PUT" and not entry_id:
+            data = self.read_payload()
+            publisher = data.get("publisher")
+            if not isinstance(publisher, str) or not re.fullmatch(r"[0-9a-f]{64}", publisher):
+                raise RequestError(400)
+            self.reply_json(200, {"updated": store.refresh(publisher, data["yaml"])})
+        elif self.command == "GET":
             self.reply_json(200, store.get(entry_id) if entry_id else store.list_entries())
         elif self.command == "POST" and entry_id is None:
             data = self.read_payload()
@@ -193,7 +234,7 @@ class SubscriptionHandler(BaseHTTPRequestHandler):
         else:
             raise RequestError(405)
 
-    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = dispatch
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = dispatch
 
 
 def make_server(port, directory, key):
