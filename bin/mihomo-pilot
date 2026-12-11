@@ -14,7 +14,9 @@ require 'ipaddr'
 require 'io/console'
 require_relative '../lib/profile'
 require_relative '../lib/run_state'
+require_relative '../lib/subscription_publishing'
 include PilotRunState
+include PilotSubscriptionPublishing
 include PilotProfile
 
 HELP = <<~TEXT
@@ -622,12 +624,15 @@ def run_pipeline(command, output, dry, backup_digest = nil)
   ai_names = ai_names.map { |name| display_names.fetch(name, name) }
   puts "Ai 首选 #{ai_names.first}，备用 #{ai_names.size - 1} 个节点" unless ai_names.empty?
   config = build_config(nodes, ai_names)
+  config = published_profile(config) if command == 'publish'
   data = YAML.dump(config)
   candidate = File.join(ROOT, ".mihomo-pilot-#{Process.pid}.yaml")
   begin
     write_private(candidate, data)
     puts "正在校验配置…" if @menu_run
     validate(candidate)
+    return data if command == 'publish'
+
     if command == 'sync' && (@menu_run || dry)
       summary = profile_summary(config)
       baseline = @preview_summary || (File.file?(TARGET) && profile_summary(profile_yaml(File.read(TARGET))))

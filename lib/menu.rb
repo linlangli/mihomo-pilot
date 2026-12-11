@@ -3,14 +3,16 @@
 require_relative 'terminal_table'
 require_relative 'workspace_menu'
 require_relative 'navigation'
+require_relative 'subscription_address_menu'
 
 class PilotMenu
   include WorkspaceMenu
+  include PilotSubscriptionAddressMenu
   include PilotNavigation
   SETTINGS = File.expand_path('~/.config/mihomo-pilot/menu-settings.json')
   LABELS = {sync: '立即同步到 ClashX', preview: '预演并检查配置', build: '导出配置文件',
             subs: '管理订阅', domains: '管理域名分流', history: '查看最近结果与缓存',
-            settings: '设置与诊断', groups: '管理策略组', add: '添加第一个订阅'}.freeze
+            settings: '设置与诊断', groups: '管理策略组', addresses: '订阅地址管理', add: '添加第一个订阅'}.freeze
 
   def self.settings
     return {} unless File.file?(SETTINGS)
@@ -71,6 +73,7 @@ class PilotMenu
     when :history then show_history
     when :settings then settings_menu
     when :groups then group_menu
+    when :addresses then subscription_address_menu
     else pipeline_menu(actions[choice])
     end
   end

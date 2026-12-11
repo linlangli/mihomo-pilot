@@ -46,6 +46,11 @@ module PilotNavigation
     '返回首页' => '结束当前查看，回到主菜单。',
     '重试本次操作' => '使用当前设置重新运行刚才失败的操作。',
     '导出配置' => '选择输出路径，重新检测、校验并生成 YAML 文件。',
+    '生成新订阅地址' => '按当前订阅来源和策略重新检测、生成配置，再发布到订阅服务器。',
+    '更新订阅地址' => '重新生成配置并替换服务器上的版本，已导入的地址保持有效。',
+    '删除订阅地址' => '撤销所选地址。客户端已经下载的配置仍保留在设备上。',
+    '查看或复制订阅地址' => '打开已发布的地址，可复制到剪贴板或显示二维码。',
+    '配置订阅服务器' => '填写发布服务的 HTTPS 根地址和管理密钥。',
     '管理订阅' => '查看订阅来源，添加、编辑或移除订阅。',
     '设置与诊断' => '检查本机内核和控制器，查看或更改使用的路径。',
     '确认回退并加载' => '用上一版替换当前配置，重载后核对策略组。',
@@ -62,6 +67,7 @@ module PilotNavigation
     case action
     when :settings then SETTINGS_ITEMS
     when :history then HISTORY_ITEMS
+    when :addresses then PilotSubscriptionAddressMenu::ADDRESS_ITEMS
     when :subs then ['＋ 添加订阅'] + (entries || subscriptions.map { |s| s.fetch('name') })
     when :domains then ['＋ 添加域名', '查询域名会走哪一组', '管理直连与拒绝规则'] + (entries || proxy_domains)
     when :groups

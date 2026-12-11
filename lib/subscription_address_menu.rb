@@ -1,0 +1,82 @@
+# frozen_string_literal: true
+
+module PilotSubscriptionAddressMenu
+  ADDRESS_ITEMS = ['生成新订阅地址', '更新订阅地址', '删除订阅地址', '查看或复制订阅地址', '配置订阅服务器'].freeze
+
+  def subscription_address_menu
+    origin = publishing_origin(publishing_settings.fetch('url'))
+    title = "订阅地址管理\n服务器 #{origin}"
+    case menu(title, ADDRESS_ITEMS)
+    when 0
+      entries = publishing_request('GET')
+      name = ask('输入新订阅地址的名称')
+      raise '名称须在 1 到 80 个字符内，且不能包含控制字符。' unless name.length.between?(1, 80) && !name.match?(/[[:cntrl:]]/)
+      raise '已有同名订阅地址，请使用其他名称。' if entries.any? { |entry| entry['name'] == name }
+      data = execute_pipeline('publish', {})
+      show_subscription_address(publishing_request('POST', payload: {'name' => name, 'yaml' => data}))
+    when 1
+      entry = pick_subscription_address('选择要更新的订阅地址')
+      return unless entry
+
+      data = execute_pipeline('publish', {})
+      publishing_request('PUT', id: entry.fetch('id'), payload: {'yaml' => data})
+      puts '已更新配置，原订阅地址继续有效。'
+      pause
+    when 2
+      entry = pick_subscription_address('选择要删除的订阅地址')
+      return unless entry && menu("删除「#{entry.fetch('name')}」后，原订阅地址将无法刷新。", ['取消', '确认删除']) == 1
+
+      publishing_request('DELETE', id: entry.fetch('id'))
+      puts '订阅地址已删除。'
+      pause
+    when 3
+      entry = pick_subscription_address('选择要查看的订阅地址')
+      show_subscription_address(publishing_request('GET', id: entry.fetch('id'))) if entry
+    when 4
+      configure_subscription_server(origin)
+    end
+  end
+
+  def pick_subscription_address(title)
+    entries = publishing_request('GET')
+    if entries.empty?
+      puts '暂无已发布的订阅地址。'
+      pause
+      return
+    end
+    choice = menu(title, entries.map { |entry| "#{entry.fetch('name')} · #{entry.fetch('updated_at')}" })
+    entries[choice] if choice
+  end
+
+  def show_subscription_address(entry)
+    url = published_url(entry)
+    case menu("订阅地址已就绪 · #{entry.fetch('name')}\n链接可下载含节点凭据的配置，请妥善保管。", ['显示订阅地址', '复制订阅地址', '显示二维码'])
+    when 0
+      puts "\n#{url}"
+      pause
+    when 1
+      _, status = Open3.capture2('/usr/bin/pbcopy', stdin_data: url)
+      puts status.success? ? '已复制订阅地址。' : '复制失败，可以重新打开并显示订阅地址。'
+      pause
+    when 2
+      begin
+        qr, status = Open3.capture2('qrencode', '-t', 'ANSIUTF8', stdin_data: url)
+        puts status.success? ? qr : '无法生成二维码。'
+      rescue Errno::ENOENT
+        puts '显示二维码需要安装 qrencode。也可以使用复制订阅地址。'
+      end
+      pause
+    end
+  end
+
+  def configure_subscription_server(origin)
+    address = publishing_origin(ask("输入订阅服务器地址（当前 #{origin}）"))
+    raise '请填写实际服务器地址。' if address.host.end_with?('.invalid')
+    key = ask('输入服务器管理密钥，输入时隐藏', secret: true)
+    raise '管理密钥应为 43 位 URL 安全令牌。' unless publishing_key?(key)
+
+    write_private(publishing_settings_path, JSON.pretty_generate({'url' => address.to_s, 'key' => key}))
+    puts '订阅服务器设置已保存。'
+    pause
+  end
+end

@@ -12,6 +12,7 @@ require 'fileutils'
 require 'net/http'
 require 'timeout'
 require 'open3'
+require 'securerandom'
 
 project = File.expand_path('..', __dir__)
 core = ENV.fetch('MIHOMO_CORE', File.expand_path('~/Library/Application Support/com.metacubex.ClashX.meta/.private_core/com.metacubex.ClashX.ProxyConfigHelper.meta'))
@@ -33,6 +34,7 @@ Dir.mktmpdir('pilot-flow-') do |dir|
         res.body = YAML.dump('proxies' => [{'name' => 'JP Tokyo 01', 'type' => 'direct'}])
       end
     when '/204' then res.status = 204
+    when '/rules' then res.body = "sample.example.org\n"
     when '/trace' then res.body = "ip=203.0.113.9\n"
     when '/ai' then res.body = 'ok'
     else res.status = 404
@@ -237,6 +239,81 @@ Dir.mktmpdir('pilot-flow-') do |dir|
     raise '已删除的默认组仍存在' if loaded['proxy-groups'].any? { |g| %w[Ai Final].include?(g['name']) }
     raise '默认规则指向错误' unless loaded['rules'].last == 'MATCH,应用代理' && loaded['rules'].include?('RULE-SET,ai,应用代理')
     raise '拒绝规则未加载' unless loaded['rules'].include?('DOMAIN-SUFFIX,ads.example.org,REJECT')
+    key = SecureRandom.urlsafe_base64(32)
+    publisher = File.join(project, 'server/subscriptions.py')
+    Open3.popen2({'PILOT_SUBSCRIPTION_ADMIN_KEY' => key}, 'python3', publisher,
+                 '--port', '0', '--data-dir', File.join(dir, 'published')) do |stdin, stdout, process|
+      stdin.close
+      begin
+        ready = Timeout.timeout(8) { stdout.gets }
+        port = Integer(ready[/127\.0\.0\.1:(\d+)/, 1])
+        origin = "http://127.0.0.1:#{port}"
+        http = Net::HTTP.new('127.0.0.1', port, nil)
+        api = '/api/v1/subscriptions'
+        admin = {'Authorization' => "Bearer #{key}"}
+        raise '管理 API 未授权时仍可使用' unless http.get(api).code == '401'
+        original = File.binread(target_path)
+        base['secret'] = 'local-controller-secret'
+        base['rule-providers']['apple_domain'] = {'type' => 'http', 'format' => 'text', 'behavior' => 'domain',
+                                                       'url' => "#{url}/rules", 'path' => './apple-local.txt'}
+        File.write(File.join(state, 'base.yaml'), YAML.dump(base))
+        PTY.spawn(env.merge('TERM' => 'dumb'), binary) do |r, w, pid|
+          Timeout.timeout(40) do
+            wait = ->(str) { r.expect(str, 8) || raise("未出现：#{str}") }
+            choose = ->(n) { wait.call('输入编号'); w.puts n }
+            choose.call(9); wait.call('subscriptions.example.invalid')
+            choose.call(5); wait.call('输入订阅服务器地址'); w.puts origin
+            wait.call('输入服务器管理密钥'); w.puts key
+            wait.call('设置已保存'); wait.call('按回车继续'); w.puts
+            choose.call(9); choose.call(1); wait.call('输入新订阅地址的名称'); w.puts '测试发布'
+            choose.call(1)
+            match = wait.call(%r{http://127\.0\.0\.1:\d+(/subscriptions/[A-Za-z0-9_-]{43}\.yaml)})
+            path = match[1]
+            wait.call('按回车继续')
+            first = http.get(path)
+            raise '订阅未下载' unless first.code == '200' && first['Cache-Control'] == 'no-store'
+            raise 'HEAD 订阅失败' unless http.head(path).code == '200'
+            profile = YAML.safe_load(first.body, aliases: true)
+            raise '发布配置缺少节点、规则或分组' unless %w[proxies proxy-groups rules rule-providers].all? { |k| profile.fetch(k).any? }
+            raise '发布配置包含桌面设置' if %w[external-controller secret mixed-port].any? { |k| profile.key?(k) }
+            raise '远程规则集不应包含本机缓存路径' if profile['rule-providers']['apple_domain'].key?('path')
+            entries = JSON.parse(http.get(api, admin).body)
+            raise '列表不应包含订阅令牌' unless entries.size == 1 && !entries.first.key?('token')
+
+            bad_template = Marshal.load(Marshal.dump(base))
+            bad_template['rule-providers']['apple_domain'] = {'type' => 'file', 'behavior' => 'domain', 'path' => './local-rules.yaml'}
+            File.write(File.join(state, 'base.yaml'), YAML.dump(bad_template))
+            w.puts
+            choose.call(9); choose.call(2); choose.call(1)
+            wait.call('需要可远程访问'); wait.call('按回车继续')
+            raise '校验失败时已发布的配置发生变化' unless http.get(path).body == first.body
+            File.write(File.join(state, 'base.yaml'), YAML.dump(base))
+            File.write(File.join(state, 'proxy-domains.json'), JSON.generate(%w[example.org published.example.com]))
+            w.puts
+            choose.call(9); choose.call(2); choose.call(1)
+            wait.call('原订阅地址继续有效'); wait.call('按回车继续')
+            second = http.get(path)
+            raise '原地址未更新' unless second.code == '200' && second.body.include?('DOMAIN-SUFFIX,published.example.com,Proxies')
+            raise '发布改变了本地运行配置' unless original == File.binread(target_path)
+            w.puts
+            choose.call(9); choose.call(3); choose.call(1); choose.call(2)
+            wait.call('订阅地址已删除'); wait.call('按回车继续')
+            raise '已删除的地址仍可下载' unless http.get(path).code == '404'
+            w.puts
+            choose.call(0)
+            r.read rescue nil
+            Process.wait(pid)
+          end
+        end
+        base.delete('secret')
+        base['rule-providers']['apple_domain'] = {'type' => 'inline', 'behavior' => 'domain', 'payload' => ['example.org']}
+        File.write(File.join(state, 'base.yaml'), YAML.dump(base))
+        puts '通过：在菜单配置发布服务、生成并下载订阅、原链接更新、删除失效。'
+      ensure
+        Process.kill('TERM', process.pid) if process.alive?
+        process.join
+      end
+    end
     # Offline sources retain the last downloaded bytes; current health is always measured.
     require 'digest'
     cache = File.join(state, 'cache', Digest::SHA256.hexdigest("#{url}/sub") + '.json')
