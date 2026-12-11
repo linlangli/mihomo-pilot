@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Test configuration
-        run: ruby test/policies.rb
+        run: /usr/bin/ruby test/policies.rb
       - name: Test with a pinned Mihomo kernel
         shell: bash
         run: |
@@ -31,4 +31,4 @@ jobs:
           gzip -dc "$asset" > mihomo
           chmod 700 mihomo
           cd "$GITHUB_WORKSPACE"
-          MIHOMO_CORE="$RUNNER_TEMP/mihomo" ruby test/menu_flow.rb
+          MIHOMO_CORE="$RUNNER_TEMP/mihomo" /usr/bin/ruby test/menu_flow.rb
